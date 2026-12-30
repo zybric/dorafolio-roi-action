@@ -7,16 +7,54 @@ import {
 import {
   escapeMarkdownCell,
   escapeMarkdownInline,
+  stripAnsiAndCsiSequences,
   stripDiagnosticControlChars,
+  truncateWellFormed,
 } from "./utils.mjs";
+
+const MAX_SARIF_URI_LENGTH = 256;
+const MAX_SARIF_MESSAGE_LENGTH = 2048;
+const MAX_SARIF_RULE_DESCRIPTION_LENGTH = 1024;
+const MAX_SARIF_RESULTS = 5000;
+const MAX_MARKDOWN_CELL_LENGTH = 512;
+const MAX_GLEIF_WARNINGS_DISPLAYED = 50;
+const MAX_STEP_SUMMARY_BYTES = 200 * 1024;
+
+const truncateReportText = (value, maxLength) =>
+  truncateWellFormed(value, maxLength);
+
+const cleanReportMarkdownInput = (value) =>
+  stripAnsiAndCsiSequences(value)
+    .replaceAll(/\r?\n|[\p{Zl}\p{Zp}]/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "")
+    .trim();
+
+const escapeBoundedMarkdownCell = (
+  value,
+  maxLength = MAX_MARKDOWN_CELL_LENGTH
+) =>
+  escapeMarkdownCell(
+    truncateWellFormed(cleanReportMarkdownInput(value), maxLength)
+  );
+
+const escapeBoundedMarkdownInline = (
+  value,
+  maxLength = MAX_MARKDOWN_CELL_LENGTH
+) =>
+  escapeMarkdownInline(
+    truncateWellFormed(cleanReportMarkdownInput(value), maxLength)
+  );
 
 const sanitizeSarifUri = (
   rawUri,
   fallback = "reports/FilingIndicators.csv"
 ) => {
-  const posix = stripDiagnosticControlChars(rawUri || fallback)
-    .replaceAll("\\", "/")
-    .replace(/^\/+/u, "");
+  const posix = truncateReportText(
+    stripDiagnosticControlChars(rawUri || fallback)
+      .replaceAll("\\", "/")
+      .replace(/^\/+/u, ""),
+    MAX_SARIF_URI_LENGTH
+  );
 
   return posix.length > 0 && !posix.startsWith("..") ? posix : fallback;
 };
@@ -40,11 +78,23 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
     targetRelativePath || report.packageName
   );
 
-  for (const diag of report.diagnostics) {
-    const safeRuleCode = stripDiagnosticControlChars(diag.ruleCode);
-    const safeMessage = stripDiagnosticControlChars(diag.message);
-    const safeGuidance = stripDiagnosticControlChars(diag.guidance);
-    const safeColumn = stripDiagnosticControlChars(diag.column ?? "");
+  for (const diag of report.diagnostics.slice(0, MAX_SARIF_RESULTS)) {
+    const safeRuleCode = truncateReportText(
+      stripDiagnosticControlChars(diag.ruleCode),
+      64
+    );
+    const safeMessage = truncateReportText(
+      stripDiagnosticControlChars(diag.message),
+      1024
+    );
+    const safeGuidance = truncateReportText(
+      stripDiagnosticControlChars(diag.guidance),
+      1024
+    );
+    const safeColumn = truncateReportText(
+      stripDiagnosticControlChars(diag.column ?? ""),
+      128
+    );
     const ruleId = `EBA-DORA/${safeRuleCode.replaceAll(/\s+/gu, "-")}`;
     const level = sarifLevelForSeverity(diag.severity);
 
@@ -52,7 +102,10 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
       rulesById.set(ruleId, {
         defaultConfiguration: { level },
         fullDescription: {
-          text: `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${safeRuleCode}. ${safeGuidance}`,
+          text: truncateReportText(
+            `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${safeRuleCode}. ${safeGuidance}`,
+            MAX_SARIF_RULE_DESCRIPTION_LENGTH
+          ),
         },
         helpUri: DORAFOLIO_VALIDATOR_URL,
         id: ruleId,
@@ -95,7 +148,10 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
         },
       ],
       message: {
-        text: `[${safeRuleCode}] ${safeMessage} Remediation: ${safeGuidance}`,
+        text: truncateReportText(
+          `[${safeRuleCode}] ${safeMessage} Remediation: ${safeGuidance}`,
+          MAX_SARIF_MESSAGE_LENGTH
+        ),
       },
       partialFingerprints: {
         primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${safeColumn}`,
@@ -194,7 +250,7 @@ export const buildStepSummaryMarkdown = ({
     "| Metric | Result |",
     "| --- | --- |",
     `| **Verdict** | **${escapeMarkdownCell(statusBadge)}** |`,
-    `| **Target Package** | \`${escapeMarkdownCell(resolvedPath || report.packageName)}\` (${escapeMarkdownCell(report.sourceKind)}) |`,
+    `| **Target Package** | \`${escapeBoundedMarkdownCell(resolvedPath || report.packageName, 256)}\` (${escapeBoundedMarkdownCell(report.sourceKind, 64)}) |`,
     `| **Blocking Errors** | **${summary.blockingCount}** |`,
     `| **Warnings** | ${summary.warningCount} |`,
     `| **Passed Rule Groups** | ${summary.passedChecksCount} |`,
@@ -209,8 +265,19 @@ export const buildStepSummaryMarkdown = ({
     lines.push("> [!WARNING]");
     lines.push("> **Opt-in GLEIF Lookup Warnings**");
 
-    for (const warning of gleifWarnings) {
-      lines.push(`> - ${escapeMarkdownInline(warning)}`);
+    const displayedWarnings = gleifWarnings.slice(
+      0,
+      MAX_GLEIF_WARNINGS_DISPLAYED
+    );
+
+    for (const warning of displayedWarnings) {
+      lines.push(`> - ${escapeBoundedMarkdownInline(warning)}`);
+    }
+
+    if (gleifWarnings.length > displayedWarnings.length) {
+      lines.push(
+        `> - _Showing first ${displayedWarnings.length} of ${gleifWarnings.length} GLEIF lookup warnings._`
+      );
     }
 
     lines.push("");
@@ -241,7 +308,7 @@ export const buildStepSummaryMarkdown = ({
       const target = diag.filePath || diag.template;
       const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
       lines.push(
-        `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.column || "-")} | ${escapeMarkdownCell(diag.message)} | ${escapeMarkdownCell(diag.guidance)} |`
+        `| \`${escapeBoundedMarkdownCell(diag.ruleCode, 64)}\` | \`${escapeBoundedMarkdownCell(target, 160)}\` | ${lineLabel} | ${escapeBoundedMarkdownCell(diag.column || "-", 96)} | ${escapeBoundedMarkdownCell(diag.message)} | ${escapeBoundedMarkdownCell(diag.guidance)} |`
       );
     }
 
@@ -266,7 +333,7 @@ export const buildStepSummaryMarkdown = ({
       const target = diag.filePath || diag.template;
       const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
       lines.push(
-        `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} | ${escapeMarkdownCell(diag.guidance)} |`
+        `| \`${escapeBoundedMarkdownCell(diag.ruleCode, 64)}\` | \`${escapeBoundedMarkdownCell(target, 160)}\` | ${lineLabel} | ${escapeBoundedMarkdownCell(diag.message)} | ${escapeBoundedMarkdownCell(diag.guidance)} |`
       );
     }
 
@@ -284,7 +351,7 @@ export const buildStepSummaryMarkdown = ({
       const target = diag.filePath || diag.template;
       const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
       lines.push(
-        `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} |`
+        `| \`${escapeBoundedMarkdownCell(diag.ruleCode, 64)}\` | \`${escapeBoundedMarkdownCell(target, 160)}\` | ${lineLabel} | ${escapeBoundedMarkdownCell(diag.message)} |`
       );
     }
 
@@ -311,5 +378,30 @@ export const buildStepSummaryMarkdown = ({
     `- **1-Click Auto-Repair & Audit Readiness:** [DoraFolio Pricing](${DORAFOLIO_PRICING_URL}) — browser-local xBRL-CSV Auto-Repair, Board & Auditor PDF validation certificates, live GLEIF LEI expiry alerts, and a tamper-evident Article 28(3) SHA-256 audit ledger.`
   );
 
-  return `${lines.join("\n")}\n`;
+  const fullMarkdown = `${lines.join("\n")}\n`;
+
+  if (Buffer.byteLength(fullMarkdown, "utf-8") <= MAX_STEP_SUMMARY_BYTES) {
+    return fullMarkdown;
+  }
+
+  const truncationNotice =
+    "\n\n_Step summary truncated to stay within GitHub Actions summary size limits._\n";
+  const maxBodyBytes =
+    MAX_STEP_SUMMARY_BYTES - Buffer.byteLength(truncationNotice, "utf-8");
+  const outLines = [];
+  let usedBytes = 0;
+
+  for (const line of lines) {
+    const lineWithNewline = `${line}\n`;
+    const lineBytes = Buffer.byteLength(lineWithNewline, "utf-8");
+
+    if (usedBytes + lineBytes > maxBodyBytes) {
+      break;
+    }
+
+    outLines.push(line);
+    usedBytes += lineBytes;
+  }
+
+  return `${outLines.join("\n")}${truncationNotice}`;
 };

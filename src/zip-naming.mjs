@@ -1,5 +1,6 @@
 import { ISO_COUNTRY_CODES } from "./constants.mjs";
 import { isValidLeiChecksum, isValidLeiSyntax } from "./lei.mjs";
+import { stripDiagnosticControlChars, truncateWellFormed } from "./utils.mjs";
 
 const CBI_INNER_DIR_MISMATCH_VERBATIM =
   "Validation STOPPED: The inner directory of the OIM-CSV file should be the same as the Filename (minus the .zip)";
@@ -223,8 +224,22 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
   return `Non-compliant EBA/NCA ZIP filename "${displayName}": ${issues.join("; ")}.`;
 };
 
+const MAX_ARCHIVE_DISPLAY_NAME_LENGTH = 160;
+
+const sanitizeArchiveDisplayName = (raw, fallback = "(unnamed).zip") => {
+  const cleaned = stripDiagnosticControlChars(raw)
+    .replaceAll(/\s+/gu, " ")
+    .trim();
+
+  if (cleaned.length === 0) {
+    return fallback;
+  }
+
+  return truncateWellFormed(cleaned, MAX_ARCHIVE_DISPLAY_NAME_LENGTH);
+};
+
 export const validateNcaZipFileName = (archiveName) => {
-  const displayName = String(archiveName ?? "").trim() || "(unnamed).zip";
+  const displayName = sanitizeArchiveDisplayName(archiveName, "(unnamed).zip");
   const stem = extractArchiveBaseStem(archiveName);
 
   if (stem.length === 0) {
@@ -290,9 +305,15 @@ export const validateNcaZipFileName = (archiveName) => {
 };
 
 export const buildInnerDirMismatchMessage = (expectedStem, rootFolders) => {
+  const safeExpectedStem = sanitizeArchiveDisplayName(expectedStem, "(none)");
+
   if (rootFolders.length === 1 && rootFolders[0] === "") {
-    return `${CBI_INNER_DIR_MISMATCH_VERBATIM}. ZIP entries sit at archive root instead of inside a single top-level directory "${expectedStem}/".`;
+    return `${CBI_INNER_DIR_MISMATCH_VERBATIM}. ZIP entries sit at archive root instead of inside a single top-level directory "${safeExpectedStem}/".`;
   }
 
-  return `${CBI_INNER_DIR_MISMATCH_VERBATIM}. Found inner root directory [${rootFolders.join(", ") || "none"}], expected exact case-sensitive "${expectedStem}".`;
+  const safeFolders = rootFolders
+    .slice(0, 10)
+    .map((folder) => sanitizeArchiveDisplayName(folder, "(empty)"));
+
+  return `${CBI_INNER_DIR_MISMATCH_VERBATIM}. Found inner root directory [${safeFolders.join(", ") || "none"}], expected exact case-sensitive "${safeExpectedStem}".`;
 };

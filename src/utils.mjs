@@ -31,14 +31,77 @@ export const parseBooleanInput = (raw, defaultValue) => {
   );
 };
 
+export const toWellFormedSafe = (value) => {
+  const raw = String(value ?? "");
+  let result = "";
+  let chunkStart = 0;
+
+  for (let index = 0; index < raw.length; index += 1) {
+    const codePoint = raw.codePointAt(index) ?? 0;
+
+    if (codePoint > 0xff_ff) {
+      index += 1;
+      continue;
+    }
+
+    if (codePoint >= 0xd8_00 && codePoint <= 0xdf_ff) {
+      result += `${raw.slice(chunkStart, index)}\uFFFD`;
+      chunkStart = index + 1;
+    }
+  }
+
+  if (chunkStart === 0) {
+    return raw;
+  }
+
+  return result + raw.slice(chunkStart);
+};
+
+export const truncateWellFormed = (value, maxLength) => {
+  const safe = toWellFormedSafe(value);
+
+  if (maxLength <= 0) {
+    return "";
+  }
+
+  if (safe.length <= maxLength) {
+    return safe;
+  }
+
+  if (maxLength <= 3) {
+    let cut = maxLength;
+
+    if (cut > 0 && (safe.codePointAt(cut - 1) ?? 0) > 0xff_ff) {
+      cut -= 1;
+    }
+
+    return safe.slice(0, cut);
+  }
+
+  let cut = maxLength - 3;
+
+  if (cut > 0 && (safe.codePointAt(cut - 1) ?? 0) > 0xff_ff) {
+    cut -= 1;
+  }
+
+  return `${safe.slice(0, cut)}...`;
+};
+
+export const stripAnsiAndCsiSequences = (value) =>
+  toWellFormedSafe(value)
+    .replaceAll(/\u001B\[[0-?]*[ -/]*[@-~]/gu, "")
+    .replaceAll(/\u009B[0-?]*[ -/]*[@-~]/gu, "")
+    .replaceAll(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)?/gu, "")
+    .replaceAll(/\u001B[@-Z\\\-_]/gu, "");
+
 export const stripDiagnosticControlChars = (value) =>
-  String(value ?? "")
-    .replaceAll(/[\r\n\t]+/gu, " ")
+  stripAnsiAndCsiSequences(value)
+    .replaceAll(/[\r\n\t\p{Zl}\p{Zp}]+/gu, " ")
     .replaceAll(/[\p{Cc}\p{Cf}]/gu, "");
 
 export const escapeMarkdownCell = (value) =>
-  String(value ?? "")
-    .replaceAll(/\r?\n/gu, " ")
+  stripAnsiAndCsiSequences(value)
+    .replaceAll(/\r?\n|[\p{Zl}\p{Zp}]/gu, " ")
     .replaceAll(/[\p{Cc}\p{Cf}]/gu, "")
     .replaceAll("\\", "\\\\")
     .replaceAll("|", "\\|")
@@ -53,10 +116,12 @@ export const escapeMarkdownInline = (value) =>
   escapeMarkdownCell(value).replaceAll("*", "\\*").replaceAll("_", "\\_");
 
 export const escapeGitHubCommandValue = (value) =>
-  String(value ?? "")
+  stripAnsiAndCsiSequences(value)
     .replaceAll("%", "%25")
     .replaceAll("\r", "%0D")
-    .replaceAll("\n", "%0A");
+    .replaceAll("\n", "%0A")
+    .replaceAll(/[\t\p{Zl}\p{Zp}]/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "");
 
 export const escapeGitHubCommandProperty = (value) =>
   escapeGitHubCommandValue(value).replaceAll(":", "%3A").replaceAll(",", "%2C");

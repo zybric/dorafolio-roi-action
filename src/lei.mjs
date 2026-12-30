@@ -4,7 +4,9 @@ import {
   GLEIF_CONCURRENCY,
   GLEIF_TIMEOUT_MS,
   MAX_GLEIF_LOOKUPS,
+  MAX_GLEIF_RESPONSE_BYTES,
 } from "./constants.mjs";
+import { stripDiagnosticControlChars, truncateWellFormed } from "./utils.mjs";
 
 const LEI_FORMAT_PATTERN = /^[A-Z0-9]{18}[0-9]{2}$/u;
 const LEI_CHECK_DIGITS_MIN = 2;
@@ -158,6 +160,179 @@ export const evaluateGleifDrift = ({
   };
 };
 
+const isPlainGleifObject = (value) =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const ACTION_GLEIF_FORBIDDEN_STATUS_CHARS_PATTERN =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const ACTION_VALID_GLEIF_REGISTRATION_STATUS_PATTERN =
+  /^[A-Za-z][A-Za-z0-9_-]{1,31}$/u;
+
+const readTrimmedGleifString = (value) => {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const trimmed = value.trim();
+
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+const readValidActionGleifRegistrationStatus = (value) => {
+  if (
+    typeof value !== "string" ||
+    ACTION_GLEIF_FORBIDDEN_STATUS_CHARS_PATTERN.test(value)
+  ) {
+    return null;
+  }
+
+  const asciiTrimmed = value.replaceAll(/^ +| +$/gu, "");
+
+  return ACTION_VALID_GLEIF_REGISTRATION_STATUS_PATTERN.test(asciiTrimmed)
+    ? asciiTrimmed.toUpperCase()
+    : null;
+};
+
+const truncateGleifStatusError = (raw, maxLen = 240) => {
+  const cleaned = stripDiagnosticControlChars(raw)
+    .replaceAll(/\s+/gu, " ")
+    .trim();
+
+  return truncateWellFormed(cleaned, maxLen);
+};
+
+const buildMalformedGleifPayloadError = (lei) => ({
+  country: null,
+  expiresWithin30Days: false,
+  found: false,
+  legalName: null,
+  lei,
+  nextRenewalDate: null,
+  registrationStatus: null,
+  source: "error",
+  statusError: "GLEIF API returned a malformed HTTP 200 payload.",
+});
+
+const buildOversizedGleifResponseError = (lei) => ({
+  country: null,
+  expiresWithin30Days: false,
+  found: false,
+  legalName: null,
+  lei,
+  nextRenewalDate: null,
+  registrationStatus: null,
+  source: "error",
+  statusError: `GLEIF API response exceeded maximum size limit (${MAX_GLEIF_RESPONSE_BYTES} bytes).`,
+});
+
+const cancelGleifResponseBodySafely = async (response) => {
+  try {
+    await response?.body?.cancel?.();
+  } catch {
+    // Ignore stream cancellation errors when discarding responses.
+  }
+};
+
+const parseBoundedContentLength = (response) => {
+  const raw = response?.headers?.get?.("content-length");
+
+  if (typeof raw !== "string") {
+    return null;
+  }
+
+  const trimmed = raw.trim();
+
+  if (!/^\d+$/u.test(trimmed)) {
+    return null;
+  }
+
+  return Number(trimmed);
+};
+
+const readBoundedGleifJsonResponse = async (response) => {
+  const declaredLength = parseBoundedContentLength(response);
+
+  if (declaredLength !== null && declaredLength > MAX_GLEIF_RESPONSE_BYTES) {
+    await cancelGleifResponseBodySafely(response);
+
+    return { ok: false, reason: "oversized" };
+  }
+
+  if (response?.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+
+        if (done) {
+          break;
+        }
+
+        if (value === undefined) {
+          continue;
+        }
+
+        const chunk =
+          value instanceof Uint8Array ? value : new Uint8Array(value);
+
+        if (totalBytes + chunk.byteLength > MAX_GLEIF_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+
+          return { ok: false, reason: "oversized" };
+        }
+
+        chunks.push(chunk);
+        totalBytes += chunk.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
+
+      return { ok: true, payload: JSON.parse(text) };
+    } catch {
+      return { ok: false, reason: "malformed" };
+    }
+  }
+
+  if (typeof response?.text === "function") {
+    const text = await response.text();
+
+    if (Buffer.byteLength(text, "utf-8") > MAX_GLEIF_RESPONSE_BYTES) {
+      return { ok: false, reason: "oversized" };
+    }
+
+    try {
+      return { ok: true, payload: JSON.parse(text) };
+    } catch {
+      return { ok: false, reason: "malformed" };
+    }
+  }
+
+  if (typeof response?.json === "function") {
+    try {
+      return { ok: true, payload: await response.json() };
+    } catch {
+      return { ok: false, reason: "malformed" };
+    }
+  }
+
+  return { ok: false, reason: "malformed" };
+};
+
 const fetchSingleGleifRecord = async (lei, { fetchImpl, nowMs }) => {
   const url = `${GLEIF_API_BASE_URL}/${encodeURIComponent(lei)}`;
 
@@ -173,6 +348,8 @@ const fetchSingleGleifRecord = async (lei, { fetchImpl, nowMs }) => {
     });
 
     if (response.status === 404) {
+      await cancelGleifResponseBodySafely(response);
+
       return {
         country: null,
         expiresWithin30Days: false,
@@ -186,6 +363,8 @@ const fetchSingleGleifRecord = async (lei, { fetchImpl, nowMs }) => {
     }
 
     if (!response.ok) {
+      await cancelGleifResponseBodySafely(response);
+
       return {
         country: null,
         expiresWithin30Days: false,
@@ -199,15 +378,60 @@ const fetchSingleGleifRecord = async (lei, { fetchImpl, nowMs }) => {
       };
     }
 
-    const payload = await response.json();
-    const attributes = payload?.data?.attributes;
-    const legalName = attributes?.entity?.legalName?.name?.trim() ?? null;
-    const country =
-      attributes?.entity?.legalAddress?.country?.trim().toUpperCase() ?? null;
-    const registrationStatus =
-      attributes?.registration?.status?.trim().toUpperCase() ?? null;
-    const nextRenewalDate =
-      attributes?.registration?.nextRenewalDate?.trim() ?? null;
+    const bodyResult = await readBoundedGleifJsonResponse(response);
+
+    if (!bodyResult.ok) {
+      return bodyResult.reason === "oversized"
+        ? buildOversizedGleifResponseError(lei)
+        : buildMalformedGleifPayloadError(lei);
+    }
+
+    const { payload } = bodyResult;
+
+    if (!isPlainGleifObject(payload) || !isPlainGleifObject(payload.data)) {
+      return buildMalformedGleifPayloadError(lei);
+    }
+
+    const attributes = payload.data.attributes;
+
+    if (!isPlainGleifObject(attributes)) {
+      return buildMalformedGleifPayloadError(lei);
+    }
+
+    const registration = attributes.registration;
+
+    if (!isPlainGleifObject(registration)) {
+      return buildMalformedGleifPayloadError(lei);
+    }
+
+    const registrationStatus = readValidActionGleifRegistrationStatus(
+      registration.status
+    );
+
+    if (registrationStatus === null) {
+      return buildMalformedGleifPayloadError(lei);
+    }
+
+    const entity = isPlainGleifObject(attributes.entity)
+      ? attributes.entity
+      : null;
+    const legalNameObj =
+      entity && isPlainGleifObject(entity.legalName) ? entity.legalName : null;
+    const legalAddressObj =
+      entity && isPlainGleifObject(entity.legalAddress)
+        ? entity.legalAddress
+        : null;
+
+    const legalName = legalNameObj
+      ? readTrimmedGleifString(legalNameObj.name)
+      : null;
+    const rawCountry = legalAddressObj
+      ? readTrimmedGleifString(legalAddressObj.country)
+      : null;
+    const country = rawCountry ? rawCountry.toUpperCase() : null;
+    const nextRenewalDate = readTrimmedGleifString(
+      registration.nextRenewalDate
+    );
 
     return {
       country,
@@ -220,7 +444,9 @@ const fetchSingleGleifRecord = async (lei, { fetchImpl, nowMs }) => {
       source: "live",
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = truncateGleifStatusError(
+      error instanceof Error ? error.message : String(error)
+    );
 
     return {
       country: null,

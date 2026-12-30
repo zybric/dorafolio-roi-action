@@ -22,6 +22,8 @@ import {
   decodeUtf8WithDiagnostics,
   extractRawCsvFirstLine,
   parseCsvText,
+  stripDiagnosticControlChars,
+  truncateWellFormed,
 } from "./utils.mjs";
 import {
   createAttachmentZipBudget,
@@ -70,13 +72,22 @@ const isOsArtifactPath = (normalizedPath) => {
   return false;
 };
 
+const LOADER_VALID_REPORT_PACKAGE_DOCUMENT_TYPES = new Set([
+  "https://xbrl.org/report-package/2023",
+  "http://xbrl.org/PWD/2020-12-09/report-package",
+]);
+
+const LOADER_VALID_REPORT_JSON_DOCUMENT_TYPE = "https://xbrl.org/2021/xbrl-csv";
+
 const isValidReportPackageJson = (text) => {
   try {
     const parsed = JSON.parse(text);
 
     return (
       typeof parsed?.documentInfo?.documentType === "string" &&
-      parsed.documentInfo.documentType.includes("report-package")
+      LOADER_VALID_REPORT_PACKAGE_DOCUMENT_TYPES.has(
+        parsed.documentInfo.documentType
+      )
     );
   } catch {
     return false;
@@ -84,14 +95,11 @@ const isValidReportPackageJson = (text) => {
 };
 
 const sanitizeLoaderDisplay = (raw, maxLen = 180) => {
-  const cleaned = String(raw ?? "")
-    .replaceAll(/[\u0000-\u001F\u007F]/gu, " ")
+  const cleaned = stripDiagnosticControlChars(raw)
     .replaceAll(/\s+/gu, " ")
     .trim();
 
-  return cleaned.length > maxLen
-    ? `${cleaned.slice(0, maxLen - 3)}...`
-    : cleaned;
+  return truncateWellFormed(cleaned, maxLen);
 };
 
 const isPlainJsonObject = (value) =>
@@ -150,7 +158,10 @@ const inspectReportJson = (text) => {
     ? docInfo.documentType
     : undefined;
 
-  if (typeof docType !== "string" || !docType.includes("xbrl-csv")) {
+  if (
+    typeof docType !== "string" ||
+    docType !== LOADER_VALID_REPORT_JSON_DOCUMENT_TYPE
+  ) {
     issues.push({ kind: "invalid_document_type" });
   }
 
@@ -602,7 +613,7 @@ const ingestAttachmentOrTopDir = ({
       rawPath.includes("\\") ||
       fileName.startsWith(".") ||
       fileName.trim().length === 0 ||
-      /[\u0000-\u001F\u007F]/u.test(fileName)
+      /[\p{Cc}\p{Cf}]/u.test(fileName)
     ) {
       state.attachmentIssues.push({
         kind: "dotfile_or_invalid_name",

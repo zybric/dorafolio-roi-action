@@ -1,5 +1,5 @@
 export const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-export const ACTION_VERSION = "1.2.2";
+export const ACTION_VERSION = "1.2.3";
 
 export const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 export const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -34,6 +34,7 @@ export const MAX_ATTACHMENT_ZIP_UNCOMPRESSED_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENT_ZIP_RATIO = 100;
 export const MAX_WALK_DEPTH = 10;
 export const MAX_GLEIF_LOOKUPS = 50;
+export const MAX_GLEIF_RESPONSE_BYTES = 256 * 1024;
 export const GLEIF_TIMEOUT_MS = 8000;
 export const GLEIF_CONCURRENCY = 5;
 

@@ -4,6 +4,7 @@ import { appendFileSync } from "node:fs";
 import {
   escapeGitHubCommandProperty,
   escapeGitHubCommandValue,
+  stripDiagnosticControlChars,
 } from "./utils.mjs";
 
 export const readActionInput = (name, env = process.env) => {
@@ -30,21 +31,7 @@ const formatAnnotationProps = ({ file, line, title } = {}) => {
   return parts.length > 0 ? ` ${parts.join(",")}` : "";
 };
 
-const sanitizeLogLine = (value) => {
-  let sanitized = "";
-
-  for (const ch of String(value ?? "")) {
-    const code = ch.codePointAt(0) ?? 0;
-
-    if (code === 0x0a || code === 0x0d || code === 0x09) {
-      sanitized += " ";
-    } else if (code >= 0x20 && code !== 0x7f) {
-      sanitized += ch;
-    }
-  }
-
-  return sanitized;
-};
+const sanitizeLogLine = (value) => stripDiagnosticControlChars(value);
 
 export const createGitHubIO = ({
   env = process.env,
@@ -105,7 +92,7 @@ export const createGitHubIO = ({
   };
 
   const logStderr = (message) => {
-    stderr.write(`${String(message ?? "")}\n`);
+    stderr.write(`${sanitizeLogLine(message)}\n`);
   };
 
   return {

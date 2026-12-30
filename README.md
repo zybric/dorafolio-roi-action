@@ -2,7 +2,7 @@
 
 [![EU DORA ITS 2024/2956](https://img.shields.io/badge/EU%20DORA-ITS%202024%2F2956-2563EB?style=flat-square)](https://dorafolio.zybric.com/validator) [![EBA DPM 4.0 xBRL-CSV](https://img.shields.io/badge/EBA%20DPM-4.0%20xBRL--CSV-0F172A?style=flat-square)](https://dorafolio.zybric.com/validator) [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE) [![Node 20 Zero Dependencies](https://img.shields.io/badge/Runtime-Node%2020%20Zero--Deps-0D9488?style=flat-square)](action.yml)
 
-Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.2.2`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
+Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.2.3`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
 
 - **101 deterministic EBA / ESA / NCA rule codes** (100 active checks + 1 non-blocking `v8887_m` deactivated-rule advisory; all 13 March 2025 deactivated EBA rules are excluded from blocking) — covers EBA 2025-04-28 master table & CSSF 2026-02 error guidance, EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.10 (including Rules 2.8, 2.18, 3.6, container & attachment rules), CSSF `ICTO004` 20 MB ZIP limit warning, `EBA.3.11` leading/trailing space detection, `Error 724` empty RoI blocking check, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, `B_99.01` closed-table limits, full active `v88xx_m` + `v22913_s` / `v23716_s` rules across `B_01.01`–`B_07.01`, `VR_2`/`VR_12`/`VR_16`/`VR_23`/`VR_71`/`VR_72`/`VR_77`/`VR_78`, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
 - **Zero runtime dependencies** — runs directly on Node 20+ built-ins (`dist/index.mjs`), with no `node_modules` supply-chain surface.
@@ -41,7 +41,7 @@ jobs:
           write-summary: "true"
 ```
 
-> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.2.2`), or pin to a specific tag (`@v1.2.2`) or commit SHA for strict reproducibility.
+> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.2.3`), or pin to a specific tag (`@v1.2.3`) or commit SHA for strict reproducibility.
 
 ### Example: Validate an Extracted Directory & Export SARIF 2.1.0 + JSON
 

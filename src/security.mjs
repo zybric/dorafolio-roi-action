@@ -10,17 +10,11 @@ export const isPathInsideRoot = (realRoot, candidatePath) => {
   );
 };
 
-const hasControlCharacters = (value) => {
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0;
+const FORBIDDEN_PATH_CONTROL_OR_FORMAT_PATTERN =
+  /[\u0000-\u001F\u007F-\u009F\p{Cf}\p{Zl}\p{Zp}]/u;
 
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-
-  return false;
-};
+const hasControlCharacters = (value) =>
+  FORBIDDEN_PATH_CONTROL_OR_FORMAT_PATTERN.test(value);
 
 export const resolveSafeWorkspacePath = (
   workspaceRoot,

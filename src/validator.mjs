@@ -27,6 +27,8 @@ import {
   isStrictIsoDate,
   isValidReportingPeriodDate,
   stripDiagnosticControlChars,
+  toWellFormedSafe,
+  truncateWellFormed,
 } from "./utils.mjs";
 import {
   buildInnerDirMismatchMessage,
@@ -392,21 +394,51 @@ const isLeiIdType = (rawType) => {
   return LEI_TYPE_INDICATORS.has(upper) || upper.includes("LEI");
 };
 
+const ACTION_MAX_DIAGNOSTIC_TEXT_LENGTH = 1024;
+const ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH = 128;
+const ACTION_MAX_DIAGNOSTIC_RULE_CODE_LENGTH = 64;
+const ACTION_MAX_DIAGNOSTIC_FILEPATH_LENGTH = 256;
+
+const truncateActionDiagnosticField = (raw, maxLength) =>
+  truncateWellFormed(stripDiagnosticControlChars(raw), maxLength);
+
 const pushDiag = (acc, item) => {
-  const safeRuleCode = stripDiagnosticControlChars(item.ruleCode);
-  const safeTemplate = stripDiagnosticControlChars(item.template);
+  const safeRuleCode = truncateActionDiagnosticField(
+    item.ruleCode,
+    ACTION_MAX_DIAGNOSTIC_RULE_CODE_LENGTH
+  );
+  const safeTemplate = truncateActionDiagnosticField(
+    item.template,
+    ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH
+  );
   const severity = EBA_DEACTIVATED_MARCH_2025_RULE_SET.has(safeRuleCode)
     ? "info"
     : item.severity;
 
   acc.diagnostics.push({
     column:
-      item.column == null ? null : stripDiagnosticControlChars(item.column),
+      item.column == null
+        ? null
+        : truncateActionDiagnosticField(
+            item.column,
+            ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH
+          ),
     filePath:
-      item.filePath == null ? null : stripDiagnosticControlChars(item.filePath),
-    guidance: stripDiagnosticControlChars(item.guidance),
+      item.filePath == null
+        ? null
+        : truncateActionDiagnosticField(
+            item.filePath,
+            ACTION_MAX_DIAGNOSTIC_FILEPATH_LENGTH
+          ),
+    guidance: truncateActionDiagnosticField(
+      item.guidance,
+      ACTION_MAX_DIAGNOSTIC_TEXT_LENGTH
+    ),
     id: `${safeRuleCode}-${safeTemplate}-${item.rowNumber ?? 0}-${acc.diagnostics.length + 1}`,
-    message: stripDiagnosticControlChars(item.message),
+    message: truncateActionDiagnosticField(
+      item.message,
+      ACTION_MAX_DIAGNOSTIC_TEXT_LENGTH
+    ),
     rowNumber: item.rowNumber ?? null,
     ruleCode: safeRuleCode,
     severity,
@@ -417,16 +449,11 @@ const pushDiag = (acc, item) => {
 const VALID_BASE_LANGUAGE_PATTERN = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/u;
 
 const sanitizeActionDiagnosticToken = (raw, maxLength = 48) => {
-  const cleaned = String(raw ?? "")
-    .replaceAll(/[\p{Cc}\p{Cf}]/gu, " ")
+  const cleaned = stripDiagnosticControlChars(raw)
     .replaceAll(/\s+/gu, " ")
     .trim();
 
-  if (cleaned.length <= maxLength) {
-    return cleaned;
-  }
-
-  return `${cleaned.slice(0, Math.max(1, maxLength - 3))}...`;
+  return truncateWellFormed(cleaned, maxLength);
 };
 
 const sanitizeActionParamKey = (raw) => sanitizeActionDiagnosticToken(raw, 48);
@@ -436,15 +463,14 @@ const formatActionDecimalsDisplay = (raw) => {
     return '"(blank)"';
   }
 
-  if (raw.length > 48 || /[\p{Cc}\p{Cf}]/u.test(raw)) {
+  if (raw.length > 48 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) {
     return JSON.stringify(sanitizeActionDiagnosticToken(raw, 48));
   }
 
-  return JSON.stringify(raw);
+  return JSON.stringify(toWellFormedSafe(raw));
 };
 
-const formatActionBoundedIntegerDisplay = (raw) =>
-  raw.length > 32 ? `${raw.slice(0, 29)}...` : raw;
+const formatActionBoundedIntegerDisplay = (raw) => truncateWellFormed(raw, 32);
 
 const describeInvalidActionEntityId = (entityId) => {
   if (entityId.length === 0) {
@@ -1412,7 +1438,9 @@ const validateFilingIndicators = (pkg, acc) => {
     } else if (rawReported !== "true") {
       has704Error = true;
       const rawDisplay =
-        rawReported.length === 0 ? "(empty)" : JSON.stringify(rawReported);
+        rawReported.length === 0
+          ? "(empty)"
+          : JSON.stringify(truncateActionDiagnosticField(rawReported, 96));
       pushDiag(acc, {
         column: "reported",
         filePath,
@@ -1456,18 +1484,22 @@ const validateFilingIndicators = (pkg, acc) => {
 };
 
 const describeInvalidParametersHeader = (rawHeaderLine) => {
+  const safeHeaderDisplay = JSON.stringify(
+    truncateActionDiagnosticField(rawHeaderLine, 96)
+  );
+
   if (rawHeaderLine.startsWith("\uFEFF")) {
     return `Invalid parameters.csv header row: line 1 starts with a hidden UTF-8 Byte Order Mark (\\uFEFF / EF BB BF) before "name,value" (ESA Error 723).`;
   }
 
   if (rawHeaderLine.includes(";")) {
-    return `Invalid parameters.csv header row: found European semicolon delimiter ${JSON.stringify(rawHeaderLine)} instead of exact comma-separated "name,value" (ESA Error 723).`;
+    return `Invalid parameters.csv header row: found European semicolon delimiter ${safeHeaderDisplay} instead of exact comma-separated "name,value" (ESA Error 723).`;
   }
 
   const commaParts = rawHeaderLine.split(",");
 
   if (rawHeaderLine.endsWith(",") || commaParts.length > 2) {
-    return `Invalid parameters.csv header row: found trailing comma or extra column(s) in ${JSON.stringify(rawHeaderLine)} instead of exact 2-column "name,value" (ESA Error 723).`;
+    return `Invalid parameters.csv header row: found trailing comma or extra column(s) in ${safeHeaderDisplay} instead of exact 2-column "name,value" (ESA Error 723).`;
   }
 
   if (
@@ -1475,10 +1507,10 @@ const describeInvalidParametersHeader = (rawHeaderLine) => {
     (commaParts[0] ?? "").trim().toLowerCase() === "name" &&
     commaParts[1] !== "value"
   ) {
-    return `Invalid parameters.csv header row: found ${JSON.stringify(rawHeaderLine)} where column 2 overwrites literal "value" (never replace "value" with an entity name, LEI, or parameter value; ESA Error 723).`;
+    return `Invalid parameters.csv header row: found ${safeHeaderDisplay} where column 2 overwrites literal "value" (never replace "value" with an entity name, LEI, or parameter value; ESA Error 723).`;
   }
 
-  return `Invalid parameters.csv header row: found ${rawHeaderLine.length === 0 ? "(empty line)" : JSON.stringify(rawHeaderLine)} instead of exact lowercase, whitespace-free "name,value" (ESA Error 723).`;
+  return `Invalid parameters.csv header row: found ${rawHeaderLine.length === 0 ? "(empty line)" : safeHeaderDisplay} instead of exact lowercase, whitespace-free "name,value" (ESA Error 723).`;
 };
 
 const validateParametersHeaderLine = (pkg, filePath, acc) => {
@@ -1642,12 +1674,13 @@ const validateParameters = (pkg, acc) => {
     const suggested = ISO_CURRENCY_CODES.has(stripped)
       ? `iso4217:${stripped}`
       : "iso4217:EUR";
+    const safeBaseCurrency = sanitizeActionDiagnosticToken(rawBaseCurrency, 96);
     pushDiag(acc, {
       column: "baseCurrency",
       filePath,
       guidance: `Set baseCurrency in reports/parameters.csv using the exact "iso4217:" prefix and ISO 4217 code without surrounding whitespace (e.g. "${suggested}").`,
       message: rawBaseCurrency
-        ? `Invalid baseCurrency "${rawBaseCurrency}" in parameters.csv; expected exact "iso4217:<ISO-4217>" (e.g. "iso4217:EUR").`
+        ? `Invalid baseCurrency "${safeBaseCurrency}" in parameters.csv; expected exact "iso4217:<ISO-4217>" (e.g. "iso4217:EUR").`
         : "Missing required baseCurrency parameter in parameters.csv.",
       rowNumber: rows.baseCurrency ?? null,
       ruleCode: "Error 714",
@@ -1930,7 +1963,7 @@ const validateCurrencyEnumCell = ({
       column,
       filePath,
       guidance: `Prefix ISO 4217 currency codes in ${template}.${column} with exact "eba_CU:" (e.g. "${suggestion}").`,
-      message: `Unprefixed or improperly prefixed currency enum "${raw}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_CU:<ISO3>" prefix.`,
+      message: `Unprefixed or improperly prefixed currency enum "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_CU:<ISO3>" prefix.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -1947,7 +1980,7 @@ const validateCurrencyEnumCell = ({
       column,
       filePath,
       guidance: `Use a valid uppercase 3-letter ISO 4217 currency code prefixed with "eba_CU:" (e.g. eba_CU:EUR, eba_CU:USD).`,
-      message: `Invalid ISO 4217 currency code "${raw}" in ${template}.${column}.`,
+      message: `Invalid ISO 4217 currency code "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column}.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -1973,7 +2006,7 @@ const validatePlainNumericCell = ({
       column,
       filePath,
       guidance: `Format numeric value in ${template}.${column} as a plain non-negative number using "." for decimals with no currency symbols, thousands separators, scientific/hex notation, or placeholders like "Not applicable"/"N/A"/"TBD" (e.g. 420000 or 420000.50; CSSF / ESA Error 305).`,
-      message: `Invalid numeric fact "${raw}" in ${template}.${column}: numeric field must not be reported with strings, placeholders, currency formatting, scientific/hex notation, or negative values (ESA Error 305).`,
+      message: `Invalid numeric fact "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column}: numeric field must not be reported with strings, placeholders, currency formatting, scientific/hex notation, or negative values (ESA Error 305).`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -1999,7 +2032,7 @@ const validateStrictIntegerCell = ({
       column,
       filePath,
       guidance: `Report a strict whole non-negative integer (digits only, e.g. 0, 30, 90) in ${template}.${column} — never fractional floats (100.5), decimal suffixes (90.0), scientific notation (1e2), hex (0x10), negative values, or placeholders like "Not applicable"/"N/A"/"None"/"-" (CSSF / ESA Error 331).`,
-      message: `Invalid integer value "${raw}" in ${template}.${column} on row ${rowNumber}: integer-type metric must be reported with a whole integer (ESA Error 331).`,
+      message: `Invalid integer value "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column} on row ${rowNumber}: integer-type metric must be reported with a whole integer (ESA Error 331).`,
       rowNumber,
       ruleCode: "Error 331",
       severity: "blocking",
@@ -2110,16 +2143,17 @@ const validateDatesNumbersAndEnums = (pkg, acc) => {
             spec.template === "B_02.02" &&
             col === "c0080" &&
             isIndefiniteContractDateToken(val);
+          const safeDateVal = sanitizeActionDiagnosticToken(val, 96);
 
           pushDiag(acc, {
             column: col,
             filePath: table.filePath,
             guidance: isIndefiniteB0202EndDate
-              ? `Replace "${val}" in B_02.02.c0080 with the official ITS (EU) 2024/2956 indefinite-contract sentinel date "${DORA_INDEFINITE_SENTINEL_DATE}" (CSSF / ESA Error 330).`
+              ? `Replace "${safeDateVal}" in B_02.02.c0080 with the official ITS (EU) 2024/2956 indefinite-contract sentinel date "${DORA_INDEFINITE_SENTINEL_DATE}" (CSSF / ESA Error 330).`
               : `Format every date in ${spec.template}.${col} strictly as a real calendar ISO 8601 date YYYY-MM-DD (never DD-MM-YYYY, YYYY-DD-MM, YYYY/MM/DD, DD.MM.YYYY, timestamps, unpadded dates, or impossible calendar dates like 2025-02-29; use "${DORA_INDEFINITE_SENTINEL_DATE}" where ITS (EU) 2024/2956 specifies a sentinel date; CSSF / ESA Error 330).`,
             message: isIndefiniteB0202EndDate
-              ? `Indefinite/open-ended contract marker "${val}" in B_02.02.c0080 (row ${row.rowNumber}): ITS (EU) 2024/2956 requires sentinel ISO 8601 date "${DORA_INDEFINITE_SENTINEL_DATE}" instead of free text (ESA Error 330).`
-              : `Invalid date "${val}" in ${spec.template}.${col} (row ${row.rowNumber}): date-type metric must be a valid calendar date in strict YYYY-MM-DD format (ESA Error 330).`,
+              ? `Indefinite/open-ended contract marker "${safeDateVal}" in B_02.02.c0080 (row ${row.rowNumber}): ITS (EU) 2024/2956 requires sentinel ISO 8601 date "${DORA_INDEFINITE_SENTINEL_DATE}" instead of free text (ESA Error 330).`
+              : `Invalid date "${safeDateVal}" in ${spec.template}.${col} (row ${row.rowNumber}): date-type metric must be a valid calendar date in strict YYYY-MM-DD format (ESA Error 330).`,
             rowNumber: row.rowNumber,
             ruleCode: "Error 330",
             severity: "blocking",
@@ -2345,7 +2379,7 @@ const validateDatesNumbersAndEnums = (pkg, acc) => {
             filePath: b0501.filePath,
             guidance:
               'Populate B_05.01.c0100 (b_05.01.0100) with a plain non-negative numeric total annual expense for every direct ICT third-party service provider (never leave blank or use placeholders like "Not applicable"/"N/A"; CSSF / ESA Error 305).',
-            message: `Missing mandatory numeric total annual expense (c0100) for direct ICT third-party service provider "${providerId || `row ${row.rowNumber}`}" in B_05.01 (ESA Error 305).`,
+            message: `Missing mandatory numeric total annual expense (c0100) for direct ICT third-party service provider "${sanitizeActionDiagnosticToken(providerId, 96) || `row ${row.rowNumber}`}" in B_05.01 (ESA Error 305).`,
             rowNumber: row.rowNumber,
             ruleCode: "Error 305",
             severity: "blocking",
@@ -2425,11 +2459,12 @@ const validateError503EntityTypes = (pkg, acc) => {
       }
 
       hasWarning = true;
+      const safeRawValue = sanitizeActionDiagnosticToken(rawValue, 96);
       pushDiag(acc, {
         column: target.column,
         filePath: table.filePath,
-        guidance: `Report the complete, case-sensitive EBA DPM code with its "eba_CT:" namespace prefix in ${target.template} ${target.column} (for example eba_CT:x318, eba_CT:x12, or eba_CT:x212 — never bare "${rawValue}"; ESA / CSSF Error 503).`,
-        message: `Invalid EBA DPM hierarchy value "${rawValue}" in ${target.template} ${target.column} (row ${row.rowNumber}): extensible main property must use a restricted eba_CT:x... code (ESA / CSSF Error 503).`,
+        guidance: `Report the complete, case-sensitive EBA DPM code with its "eba_CT:" namespace prefix in ${target.template} ${target.column} (for example eba_CT:x318, eba_CT:x12, or eba_CT:x212 — never bare "${safeRawValue}"; ESA / CSSF Error 503).`,
+        message: `Invalid EBA DPM hierarchy value "${safeRawValue}" in ${target.template} ${target.column} (row ${row.rowNumber}): extensible main property must use a restricted eba_CT:x... code (ESA / CSSF Error 503).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 503",
         severity: "warning",
@@ -2469,11 +2504,12 @@ const validateError503GeographyColumns = (pkg, acc) => {
       }
 
       hasWarning = true;
+      const safeRawCountry = sanitizeActionDiagnosticToken(rawCountry, 96);
       pushDiag(acc, {
         column: target.column,
         filePath: table.filePath,
-        guidance: `Replace "${rawCountry}" in ${target.template} ${target.column} with a case-sensitive prefixed ISO 3166-1 alpha-2 EBA geography code (e.g. eba_GA:LU, eba_GA:DE, eba_GA:IE — never plain country names or wrong-case prefixes; ESA / CSSF Error 503).`,
-        message: `Invalid geography hierarchy value "${rawCountry}" in ${target.template} ${target.column} (row ${row.rowNumber}): must use a restricted eba_GA:<ISO2> code from the EBA DPM drop-down list (ESA / CSSF Error 503).`,
+        guidance: `Replace "${safeRawCountry}" in ${target.template} ${target.column} with a case-sensitive prefixed ISO 3166-1 alpha-2 EBA geography code (e.g. eba_GA:LU, eba_GA:DE, eba_GA:IE — never plain country names or wrong-case prefixes; ESA / CSSF Error 503).`,
+        message: `Invalid geography hierarchy value "${safeRawCountry}" in ${target.template} ${target.column} (row ${row.rowNumber}): must use a restricted eba_GA:<ISO2> code from the EBA DPM drop-down list (ESA / CSSF Error 503).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 503",
         severity: "warning",
@@ -2516,11 +2552,12 @@ const validateError503B0202CountryKeyCell = ({
     return false;
   }
 
+  const safeRawCountry = sanitizeActionDiagnosticToken(rawCountry, 96);
   pushDiag(acc, {
     column,
     filePath,
-    guidance: `Replace "${rawCountry}" in B_02.02 ${column} with a case-sensitive prefixed EBA geography code (e.g. eba_GA:IE, eba_GA:DE, eba_GA:LU) or eba_GA:qx2007 when unknown — never plain country names, bare 2-letter codes, or free-text "Not applicable"/"N/A" (ESA / CSSF Error 503).`,
-    message: `Invalid restricted hierarchy value "${rawCountry}" in B_02.02 ${column} (row ${rowNumber}): must use eba_GA:<ISO2> or eba_GA:qx2007 (ESA / CSSF Error 503).`,
+    guidance: `Replace "${safeRawCountry}" in B_02.02 ${column} with a case-sensitive prefixed EBA geography code (e.g. eba_GA:IE, eba_GA:DE, eba_GA:LU) or eba_GA:qx2007 when unknown — never plain country names, bare 2-letter codes, or free-text "Not applicable"/"N/A" (ESA / CSSF Error 503).`,
+    message: `Invalid restricted hierarchy value "${safeRawCountry}" in B_02.02 ${column} (row ${rowNumber}): must use eba_GA:<ISO2> or eba_GA:qx2007 (ESA / CSSF Error 503).`,
     rowNumber,
     ruleCode: "Error 503",
     severity: "warning",
@@ -2551,11 +2588,12 @@ const validateError503B0202Fields = (pkg, acc) => {
         !VALID_EBA_QCO_CODE_PATTERN.test(rawCodeType)
       ) {
         hasWarning = true;
+        const safeCodeType = sanitizeActionDiagnosticToken(rawCodeType, 96);
         pushDiag(acc, {
           column: "c0040",
           filePath: b0202.filePath,
-          guidance: `Replace "${rawCodeType}" in B_02.02 c0040 with an exact restricted EBA identifier scheme code from eba_qCO:qx2000..eba_qCO:qx2005 (for example eba_qCO:qx2000 for LEI — never custom national codes like UK_CRN or LU_VAT or unprefixed values; ESA / CSSF Error 503).`,
-          message: `Invalid identifier scheme code "${rawCodeType}" in B_02.02 c0040 (row ${row.rowNumber}): must be one of the restricted eba_qCO:qx2000..eba_qCO:qx2005 EBA hierarchy values (ESA / CSSF Error 503).`,
+          guidance: `Replace "${safeCodeType}" in B_02.02 c0040 with an exact restricted EBA identifier scheme code from eba_qCO:qx2000..eba_qCO:qx2005 (for example eba_qCO:qx2000 for LEI — never custom national codes like UK_CRN or LU_VAT or unprefixed values; ESA / CSSF Error 503).`,
+          message: `Invalid identifier scheme code "${safeCodeType}" in B_02.02 c0040 (row ${row.rowNumber}): must be one of the restricted eba_qCO:qx2000..eba_qCO:qx2005 EBA hierarchy values (ESA / CSSF Error 503).`,
           rowNumber: row.rowNumber,
           ruleCode: "Error 503",
           severity: "warning",
@@ -2632,11 +2670,12 @@ const validateError503ProviderCodeTypes = (pkg, acc) => {
         }
 
         hasWarning = true;
+        const safeCodeType = sanitizeActionDiagnosticToken(rawCodeType, 96);
         pushDiag(acc, {
           column,
           filePath: table.filePath,
-          guidance: `Replace "${rawCodeType}" in ${target.template} ${column} with a restricted EBA identifier scheme code from eba_qCO:qx2000..eba_qCO:qx2005 (e.g. eba_qCO:qx2000 for LEI — never custom national codes like UK_CRN or LU_VAT or unprefixed qx200x; ESA / CSSF Error 503).`,
-          message: `Invalid provider identifier scheme "${rawCodeType}" in ${target.template} ${column} (row ${row.rowNumber}): must use a restricted eba_qCO:qx2000..eba_qCO:qx2005 EBA hierarchy value (ESA / CSSF Error 503).`,
+          guidance: `Replace "${safeCodeType}" in ${target.template} ${column} with a restricted EBA identifier scheme code from eba_qCO:qx2000..eba_qCO:qx2005 (e.g. eba_qCO:qx2000 for LEI — never custom national codes like UK_CRN or LU_VAT or unprefixed qx200x; ESA / CSSF Error 503).`,
+          message: `Invalid provider identifier scheme "${safeCodeType}" in ${target.template} ${column} (row ${row.rowNumber}): must use a restricted eba_qCO:qx2000..eba_qCO:qx2005 EBA hierarchy value (ESA / CSSF Error 503).`,
           rowNumber: row.rowNumber,
           ruleCode: "Error 503",
           severity: "warning",
@@ -2669,11 +2708,14 @@ const validateError503B0102Hierarchy = (pkg, acc) => {
     }
 
     hasBlocking = true;
+    const safeHierarchyVal = JSON.stringify(
+      sanitizeActionDiagnosticToken(rawValue, 96)
+    );
     pushDiag(acc, {
       column: "c0050",
       filePath: b0102.filePath,
-      guidance: `Replace ${JSON.stringify(rawValue)} in B_01.02 c0050 with one of the 5 exact case-sensitive EBA 4.0 hierarchy codes: eba_RP:x21 (entity not part of a group), eba_RP:x53 (ultimate parent), eba_RP:x551 (intermediate parent), eba_RP:x56 (subsidiary), or eba_RP:x210 (other entity in scope) — never eba_CT:* prefixes or bare codes (ESA / CSSF Error 503).`,
-      message: `Invalid entity hierarchy code ${JSON.stringify(rawValue)} in B_01.02 c0050 (row ${row.rowNumber}): EBA 4.0 restricts B_01.02.c0050 strictly to eba_RP:x21, eba_RP:x53, eba_RP:x551, eba_RP:x56, or eba_RP:x210 (ESA / CSSF Error 503).`,
+      guidance: `Replace ${safeHierarchyVal} in B_01.02 c0050 with one of the 5 exact case-sensitive EBA 4.0 hierarchy codes: eba_RP:x21 (entity not part of a group), eba_RP:x53 (ultimate parent), eba_RP:x551 (intermediate parent), eba_RP:x56 (subsidiary), or eba_RP:x210 (other entity in scope) — never eba_CT:* prefixes or bare codes (ESA / CSSF Error 503).`,
+      message: `Invalid entity hierarchy code ${safeHierarchyVal} in B_01.02 c0050 (row ${row.rowNumber}): EBA 4.0 restricts B_01.02.c0050 strictly to eba_RP:x21, eba_RP:x53, eba_RP:x551, eba_RP:x56, or eba_RP:x210 (ESA / CSSF Error 503).`,
       rowNumber: row.rowNumber,
       ruleCode: "Error 503",
       severity: "blocking",
@@ -2704,11 +2746,14 @@ const validateError503B0401Nature = (pkg, acc) => {
     }
 
     hasBlocking = true;
+    const safeNatureVal = JSON.stringify(
+      sanitizeActionDiagnosticToken(rawValue, 96)
+    );
     pushDiag(acc, {
       column: "c0030",
       filePath: b0401.filePath,
-      guidance: `Replace ${JSON.stringify(rawValue)} in B_04.01 c0030 with exact case-sensitive eba_ZZ:x838 (branch of a financial entity) or eba_ZZ:x839 (not a branch) — never eba_BT:* codes or Function IDs (ESA / CSSF Error 503 / VR_67–VR_68).`,
-      message: `Invalid nature-of-entity code ${JSON.stringify(rawValue)} in B_04.01 c0030 (row ${row.rowNumber}): EBA 4.0 restricts B_04.01.c0030 strictly to eba_ZZ:x838 or eba_ZZ:x839 (ESA / CSSF Error 503 / VR_67–VR_68).`,
+      guidance: `Replace ${safeNatureVal} in B_04.01 c0030 with exact case-sensitive eba_ZZ:x838 (branch of a financial entity) or eba_ZZ:x839 (not a branch) — never eba_BT:* codes or Function IDs (ESA / CSSF Error 503 / VR_67–VR_68).`,
+      message: `Invalid nature-of-entity code ${safeNatureVal} in B_04.01 c0030 (row ${row.rowNumber}): EBA 4.0 restricts B_04.01.c0030 strictly to eba_ZZ:x838 or eba_ZZ:x839 (ESA / CSSF Error 503 / VR_67–VR_68).`,
       rowNumber: row.rowNumber,
       ruleCode: "Error 503",
       severity: "blocking",
@@ -3069,11 +3114,12 @@ const validateForeignKeys = (pkg, acc) => {
 
       if (!check.parentSet.has(refValue.toUpperCase())) {
         orphanCount += 1;
+        const safeRefValue = sanitizeActionDiagnosticToken(refValue, 96);
         pushDiag(acc, {
           column: targetColumn,
           filePath: childTable.filePath,
-          guidance: `Register "${refValue}" in ${check.parentTemplate} or fix the ${check.label} reference in ${check.childTemplate} row ${row.rowNumber}.`,
-          message: `Orphan foreign key: ${check.label} "${refValue}" in ${check.childTemplate}.${targetColumn} does not exist in ${check.parentTemplate}.`,
+          guidance: `Register "${safeRefValue}" in ${check.parentTemplate} or fix the ${check.label} reference in ${check.childTemplate} row ${row.rowNumber}.`,
+          message: `Orphan foreign key: ${check.label} "${safeRefValue}" in ${check.childTemplate}.${targetColumn} does not exist in ${check.parentTemplate}.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3101,11 +3147,12 @@ const validateForeignKeys = (pkg, acc) => {
         !branchKeys.has(branchRef.toUpperCase())
       ) {
         orphanCount += 1;
+        const safeBranchRef = sanitizeActionDiagnosticToken(branchRef, 96);
         pushDiag(acc, {
           column: "c0040",
           filePath: b0401.filePath,
-          guidance: `Register branch "${branchRef}" in B_01.03 or correct the Branch Identification Code reference in B_04.01 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Branch Identification Code "${branchRef}" in B_04.01.c0040 does not exist in B_01.03.`,
+          guidance: `Register branch "${safeBranchRef}" in B_01.03 or correct the Branch Identification Code reference in B_04.01 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Branch Identification Code "${safeBranchRef}" in B_04.01.c0040 does not exist in B_01.03.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3134,13 +3181,17 @@ const validateForeignKeys = (pkg, acc) => {
 
       if (!isKnownRecipient) {
         orphanCount += 1;
+        const safeRecipientRef = sanitizeActionDiagnosticToken(
+          recipientRef,
+          96
+        );
         pushDiag(acc, {
           column: "c0060",
           filePath: b0502.filePath,
           guidance: isDirectRank
-            ? `Register "${recipientRef}" in B_05.01 (or B_01.02 for direct entity recipients) or correct c0060 in B_05.02 row ${row.rowNumber}.`
-            : `Register upstream ICT provider "${recipientRef}" in B_05.01 or correct c0060 in B_05.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Direct ICT Provider / Recipient Identifier "${recipientRef}" in B_05.02.c0060 does not exist in B_05.01.`,
+            ? `Register "${safeRecipientRef}" in B_05.01 (or B_01.02 for direct entity recipients) or correct c0060 in B_05.02 row ${row.rowNumber}.`
+            : `Register upstream ICT provider "${safeRecipientRef}" in B_05.01 or correct c0060 in B_05.02 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Direct ICT Provider / Recipient Identifier "${safeRecipientRef}" in B_05.02.c0060 does not exist in B_05.01.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3160,11 +3211,12 @@ const validateForeignKeys = (pkg, acc) => {
 
       if (entityRef.length > 0 && !entityKeys.has(entityRef.toUpperCase())) {
         orphanCount += 1;
+        const safeEntityRef = sanitizeActionDiagnosticToken(entityRef, 96);
         pushDiag(acc, {
           column: "c0020",
           filePath: b0202.filePath,
-          guidance: `Register "${entityRef}" in B_01.02 or fix the Entity Making Use LEI reference in B_02.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Entity Making Use LEI "${entityRef}" in B_02.02.c0020 does not exist in B_01.02.`,
+          guidance: `Register "${safeEntityRef}" in B_01.02 or fix the Entity Making Use LEI reference in B_02.02 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Entity Making Use LEI "${safeEntityRef}" in B_02.02.c0020 does not exist in B_01.02.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3179,11 +3231,12 @@ const validateForeignKeys = (pkg, acc) => {
         !providerKeys.has(providerRef.toUpperCase())
       ) {
         orphanCount += 1;
+        const safeProviderRef = sanitizeActionDiagnosticToken(providerRef, 96);
         pushDiag(acc, {
           column: "c0030",
           filePath: b0202.filePath,
-          guidance: `Register "${providerRef}" in B_05.01 or fix the ICT Provider Identifier reference in B_02.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: ICT Provider Identifier "${providerRef}" in B_02.02.c0030 does not exist in B_05.01.`,
+          guidance: `Register "${safeProviderRef}" in B_05.01 or fix the ICT Provider Identifier reference in B_02.02 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: ICT Provider Identifier "${safeProviderRef}" in B_02.02.c0030 does not exist in B_05.01.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3195,11 +3248,12 @@ const validateForeignKeys = (pkg, acc) => {
 
       if (fnRef.length > 0 && !functionKeys.has(fnRef.toUpperCase())) {
         orphanCount += 1;
+        const safeFnRef = sanitizeActionDiagnosticToken(fnRef, 96);
         pushDiag(acc, {
           column: "c0050",
           filePath: b0202.filePath,
-          guidance: `Register Function ID "${fnRef}" in B_06.01 or correct the reference in B_02.02.c0050.`,
-          message: `Orphan foreign key: Function ID "${fnRef}" in B_02.02.c0050 does not exist in B_06.01.`,
+          guidance: `Register Function ID "${safeFnRef}" in B_06.01 or correct the reference in B_02.02.c0050.`,
+          message: `Orphan foreign key: Function ID "${safeFnRef}" in B_02.02.c0050 does not exist in B_06.01.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -4215,8 +4269,8 @@ const isEuidCodeType = (rawType) => {
 
   return (
     stripped === "EUID" ||
-    stripped === "QX2001" ||
-    stripped === "X2001" ||
+    stripped === "QX2002" ||
+    stripped === "X2002" ||
     String(rawType ?? "")
       .trim()
       .toUpperCase()
@@ -4279,6 +4333,7 @@ const validateB0501EuidSyntax = ({
   rowNumber,
 }) => {
   const trimmed = String(rawId ?? "").trim();
+  const safeTrimmed = sanitizeActionDiagnosticToken(trimmed, 96);
 
   if (isValidBrisEuid(trimmed)) {
     const prefix = trimmed.slice(0, 2);
@@ -4293,7 +4348,7 @@ const validateB0501EuidSyntax = ({
         column: "c0010 / c0080",
         filePath,
         guidance: `Align B_05.01 c0010 (BRIS EUID) and c0080 (country of headquarters) with the official EU Business Registers Interconnection System (BRIS) record, or use the provider's official 20-character ISO 17442 LEI (c0020 = LEI / eba_qCO:qx2000).`,
-        message: `BRIS EUID "${trimmed}" in B_05.01 c0010 has registry country prefix "${prefix}" (${expectedCountry}), which conflicts with declared country "${country}" in c0080 (EBA VR_72).`,
+        message: `BRIS EUID "${safeTrimmed}" in B_05.01 c0010 has registry country prefix "${prefix}" (${expectedCountry}), which conflicts with declared country "${country}" in c0080 (EBA VR_72).`,
         rowNumber,
         ruleCode: "VR_72",
         severity: "blocking",
@@ -4311,8 +4366,8 @@ const validateB0501EuidSyntax = ({
     pushDiag(acc, {
       column: "c0010",
       filePath,
-      guidance: `EUID is restricted to EEA/BRIS registries (27 EU Member States incl. GR/EL plus IS, LI, NO). Replace "${trimmed}" with a valid 20-character ISO 17442 LEI (c0020 = LEI / eba_qCO:qx2000) for non-EEA providers or enter the provider's official EEA BRIS EUID (EBA VR_72).`,
-      message: `Invalid BRIS EUID "${trimmed}" in B_05.01 c0010: country prefix "${prefix}" is not an EEA/BRIS Member State code (EBA VR_72).`,
+      guidance: `EUID is restricted to EEA/BRIS registries (27 EU Member States incl. GR/EL plus IS, LI, NO). Replace "${safeTrimmed}" with a valid 20-character ISO 17442 LEI (c0020 = LEI / eba_qCO:qx2000) for non-EEA providers or enter the provider's official EEA BRIS EUID (EBA VR_72).`,
+      message: `Invalid BRIS EUID "${safeTrimmed}" in B_05.01 c0010: country prefix "${prefix}" is not an EEA/BRIS Member State code (EBA VR_72).`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4328,8 +4383,8 @@ const validateB0501EuidSyntax = ({
     pushDiag(acc, {
       column: "c0010",
       filePath,
-      guidance: `Switch c0020 to LEI (eba_qCO:qx2000) if "${trimmed}" is a 20-character ISO 17442 LEI, or enter the provider's official BRIS EUID (e.g. DEK1101R.HRB123456) (EBA VR_72).`,
-      message: `B_05.01 row ${rowNumber} marks "${trimmed}" as EUID (c0020), but the value matches a 20-character LEI without a BRIS "." delimiter (EBA VR_72).`,
+      guidance: `Switch c0020 to LEI (eba_qCO:qx2000) if "${safeTrimmed}" is a 20-character ISO 17442 LEI, or enter the provider's official BRIS EUID (e.g. DEK1101R.HRB123456) (EBA VR_72).`,
+      message: `B_05.01 row ${rowNumber} marks "${safeTrimmed}" as EUID (c0020), but the value matches a 20-character LEI without a BRIS "." delimiter (EBA VR_72).`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4345,7 +4400,7 @@ const validateB0501EuidSyntax = ({
       filePath,
       guidance:
         'Replace raw VAT, tax, or national registration numbers with the official BRIS EUID containing a "." delimiter (<CountryCode><RegisterCode>.<RegistrationNumber>, e.g. DEK1101R.HRB123456 or LURCS.B123456) (EBA VR_72).',
-      message: `Invalid EUID "${trimmed}" in B_05.01 c0010: missing the mandatory BRIS "." separator required by EBA VR_72.`,
+      message: `Invalid EUID "${safeTrimmed}" in B_05.01 c0010: missing the mandatory BRIS "." separator required by EBA VR_72.`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4360,7 +4415,7 @@ const validateB0501EuidSyntax = ({
     filePath,
     guidance:
       'Enter a valid BRIS EUID starting with the 2-letter uppercase EEA/BRIS country code and register prefix followed by "." and the registration identifier (e.g. DEK1101R.HRB123456) (EBA VR_72).',
-    message: `Malformed BRIS EUID "${trimmed}" in B_05.01 c0010 fails EBA VR_72 structural validation.`,
+    message: `Malformed BRIS EUID "${safeTrimmed}" in B_05.01 c0010 fails EBA VR_72 structural validation.`,
     rowNumber,
     ruleCode: "VR_72",
     severity: "blocking",
@@ -4381,7 +4436,13 @@ const validateNonEeaB0501Row = ({
   rowNumber,
 }) => {
   const trimmedId = String(rawId ?? "").trim();
-  const providerLabel = legalName || trimmedId || `row ${rowNumber}`;
+  const safeTrimmedId = sanitizeActionDiagnosticToken(trimmedId, 96);
+  const safeRawId = sanitizeActionDiagnosticToken(rawId, 96);
+  const safeRawType = sanitizeActionDiagnosticToken(rawType, 96);
+  const providerLabel = sanitizeActionDiagnosticToken(
+    legalName || trimmedId || `row ${rowNumber}`,
+    96
+  );
   const isIndividual = isIndividualPersonType(personType);
 
   if (trimmedId.length === 0) {
@@ -4408,9 +4469,9 @@ const validateNonEeaB0501Row = ({
       column: "c0010 / c0020",
       filePath,
       guidance: isIndividual
-        ? `Replace EUID "${trimmedId}" with a valid national or business identifier (e.g. PNR, NIN, VAT, or CRN) in B_05.01 c0010 and matching c0020. Under ITS (EU) 2024/2956 and EBA VR_72, EUID is restricted to EEA-established providers and cannot be used for non-EEA individuals (${country}).`
-        : `Replace EUID "${trimmedId}" with the provider's valid 20-character ISO 17442 LEI in B_05.01 c0010 and set c0020 to LEI (eba_qCO:qx2000). Under ITS (EU) 2024/2956 and EBA VR_72, EUID is restricted to EEA-established providers; non-EEA ICT providers (${country}) must provide a valid 20-character LEI.`,
-      message: `Non-EEA ICT provider "${providerLabel}" (${country}) cannot use EUID "${trimmedId}" in B_05.01 under ITS (EU) 2024/2956 and EBA VR_72.`,
+        ? `Replace EUID "${safeTrimmedId}" with a valid national or business identifier (e.g. PNR, NIN, VAT, or CRN) in B_05.01 c0010 and matching c0020. Under ITS (EU) 2024/2956 and EBA VR_72, EUID is restricted to EEA-established providers and cannot be used for non-EEA individuals (${country}).`
+        : `Replace EUID "${safeTrimmedId}" with the provider's valid 20-character ISO 17442 LEI in B_05.01 c0010 and set c0020 to LEI (eba_qCO:qx2000). Under ITS (EU) 2024/2956 and EBA VR_72, EUID is restricted to EEA-established providers; non-EEA ICT providers (${country}) must provide a valid 20-character LEI.`,
+      message: `Non-EEA ICT provider "${providerLabel}" (${country}) cannot use EUID "${safeTrimmedId}" in B_05.01 under ITS (EU) 2024/2956 and EBA VR_72.`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4433,7 +4494,7 @@ const validateNonEeaB0501Row = ({
       column: "c0010 / c0020",
       filePath,
       guidance: `Provide a valid 20-character ISO 17442 LEI in B_05.01 c0010 and set c0020 to LEI (eba_qCO:qx2000). Under ITS (EU) 2024/2956 and EBA VR_72, non-EEA third-party ICT providers (${country}) cannot use EUID or non-LEI identifiers and must provide a valid 20-character LEI.`,
-      message: `Non-EEA ICT provider "${providerLabel}" (${country}) uses non-LEI code type "${rawType}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require a valid 20-character LEI.`,
+      message: `Non-EEA ICT provider "${providerLabel}" (${country}) uses non-LEI code type "${safeRawType}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require a valid 20-character LEI.`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4448,7 +4509,7 @@ const validateNonEeaB0501Row = ({
       column: "c0010",
       filePath,
       guidance: `Enter a valid 20-character uppercase ISO 17442 LEI satisfying Mod-97-10 check digits in B_05.01 c0010 (c0020 = LEI / eba_qCO:qx2000). Under ITS (EU) 2024/2956 and EBA VR_72, non-EEA ICT providers (${country}) cannot use EUID and must provide a valid 20-character LEI.`,
-      message: `Non-EEA ICT provider "${providerLabel}" (${country}) has invalid LEI "${rawId}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require a valid 20-character LEI.`,
+      message: `Non-EEA ICT provider "${providerLabel}" (${country}) has invalid LEI "${safeRawId}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require a valid 20-character LEI.`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4494,12 +4555,16 @@ const validateB0501ProviderRow = ({
     trimmedId.length === 0 &&
     (legalName.length > 0 || rawType.length > 0 || country.length > 0)
   ) {
+    const safeProviderName = sanitizeActionDiagnosticToken(
+      legalName || `row ${rowNumber}`,
+      96
+    );
     pushDiag(acc, {
       column: "c0010",
       filePath,
       guidance:
         "Populate a valid 20-character ISO 17442 LEI (preferred) or EUID in B_05.01 c0010 with matching identifier type in c0020.",
-      message: `ICT provider "${legalName || `row ${rowNumber}`}" in B_05.01 is missing a required LEI or EUID identifier (c0010).`,
+      message: `ICT provider "${safeProviderName}" in B_05.01 is missing a required LEI or EUID identifier (c0010).`,
       rowNumber,
       ruleCode: "B_05.01-PROVIDER-ID",
       severity: "blocking",
@@ -4527,11 +4592,16 @@ const validateB0501ProviderRow = ({
     isExplicitLegalPersonType(personType) &&
     !isLeiIdType(rawType)
   ) {
+    const safeProviderLabel = sanitizeActionDiagnosticToken(
+      legalName || trimmedId,
+      96
+    );
+    const safeRawType = sanitizeActionDiagnosticToken(rawType, 96);
     pushDiag(acc, {
       column: "c0010 / c0020",
       filePath,
-      guidance: `Provide a valid 20-character ISO 17442 LEI (c0020 = LEI / eba_qCO:qx2000) or official EEA BRIS EUID (c0020 = EUID / eba_qCO:qx2001) in B_05.01 for EEA legal entity ICT provider "${legalName || trimmedId}" (${country}).`,
-      message: `EEA legal entity ICT provider "${legalName || trimmedId}" (${country}) uses unsupported identifier code type "${rawType}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require LEI or BRIS EUID for EEA legal persons (eba_CT:x212).`,
+      guidance: `Provide a valid 20-character ISO 17442 LEI (c0020 = LEI / eba_qCO:qx2000) or official EEA BRIS EUID (c0020 = EUID / eba_qCO:qx2002) in B_05.01 for EEA legal entity ICT provider "${safeProviderLabel}" (${country}).`,
+      message: `EEA legal entity ICT provider "${safeProviderLabel}" (${country}) uses unsupported identifier code type "${safeRawType}" in B_05.01; ITS (EU) 2024/2956 and EBA VR_72 require LEI or BRIS EUID for EEA legal persons (eba_CT:x212).`,
       rowNumber,
       ruleCode: "VR_72",
       severity: "blocking",
@@ -4722,7 +4792,7 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
             source.template === "B_05.01"
               ? `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in ${source.template}.${source.leiCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${source.typeCol} (EBA ${source.ruleCode}).`
               : `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in ${source.template}.${source.leiCol} with no leading/trailing whitespace (EBA ${source.ruleCode}).`,
-          message: `Invalid LEI "${rawId}" in ${source.template}.${source.leiCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA ${source.ruleCode}).`,
+          message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in ${source.template}.${source.leiCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA ${source.ruleCode}).`,
           rowNumber: row.rowNumber,
           ruleCode: source.ruleCode,
           severity: "blocking",
@@ -4775,11 +4845,7 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
           strippedType === "QX2000" ||
           strippedType === "X2000" ||
           rawAdditionalType.trim().toUpperCase().includes("LEI"));
-      const isAdditionalEuid =
-        strippedType === "EUID" ||
-        strippedType === "QX2002" ||
-        strippedType === "X2002" ||
-        rawAdditionalType.trim().toUpperCase().includes("EUID");
+      const isAdditionalEuid = isEuidCodeType(rawAdditionalType);
 
       if (isExplicitLei) {
         if (
@@ -4879,7 +4945,7 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
             column: idCol,
             filePath: b0502.filePath,
             guidance: `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in B_05.02.${idCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${typeCol} (EBA VR_71).`,
-            message: `Invalid LEI "${rawId}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA VR_71).`,
+            message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA VR_71).`,
             rowNumber: row.rowNumber,
             ruleCode: "VR_71",
             severity: "blocking",
@@ -4957,7 +5023,7 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
           filePath: item.filePath,
           guidance:
             "Retry live GLEIF reconciliation when api.gleif.org is reachable or within your daily batch quota; do not treat an API timeout or rate limit as a confirmed LEI mismatch.",
-          message: `Live GLEIF lookup unavailable for LEI "${item.lei}" (${record.statusError ?? record.registrationStatus ?? "network/API error"}); legal name and status could not be verified.`,
+          message: `Live GLEIF lookup unavailable for LEI "${item.lei}" (${sanitizeActionDiagnosticToken(record.statusError ?? record.registrationStatus ?? "network/API error", 120)}); legal name and status could not be verified.`,
           rowNumber: item.rowNumber,
           ruleCode: "GLEIF-LOOKUP-UNAVAILABLE",
           severity: "warning",
@@ -4985,11 +5051,19 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
     }
 
     if (record.found && !drift.nameMatch) {
+      const safeReportedName = sanitizeActionDiagnosticToken(
+        item.legalName ?? "",
+        120
+      );
+      const safeRecordName = sanitizeActionDiagnosticToken(
+        record.legalName ?? "",
+        120
+      );
       pushDiag(acc, {
         column: item.template === "B_05.01" ? "c0050" : "c0020",
         filePath: item.filePath,
-        guidance: `Update reported legal name to match the official GLEIF legal name: "${record.legalName ?? ""}".`,
-        message: `Legal name drift vs. GLEIF for ${item.lei}: reported "${item.legalName ?? ""}" differs from "${record.legalName ?? ""}" (EBA ${ruleCode}).`,
+        guidance: `Update reported legal name to match the official GLEIF legal name: "${safeRecordName}".`,
+        message: `Legal name drift vs. GLEIF for ${item.lei}: reported "${safeReportedName}" differs from "${safeRecordName}" (EBA ${ruleCode}).`,
         rowNumber: item.rowNumber,
         ruleCode,
         severity: "blocking",
@@ -5036,7 +5110,7 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
         filePath: item.filePath,
         guidance:
           "Schedule LEI renewal outreach before the upcoming GLEIF renewal deadline to avoid NCA rejection.",
-        message: `GLEIF LEI "${item.lei}" is due for renewal within 30 days (${record.nextRenewalDate ?? "soon"}).`,
+        message: `GLEIF LEI "${item.lei}" is due for renewal within 30 days (${sanitizeActionDiagnosticToken(record.nextRenewalDate ?? "soon", 48)}).`,
         rowNumber: item.rowNumber,
         ruleCode: "GLEIF-RENEWAL-30D",
         severity: "warning",
@@ -5080,11 +5154,19 @@ const validateCrossTableLeiConsistency = (extractedLeis, acc) => {
 
         if (normalizeLegalName(item.legalName) !== normalizedBaseName) {
           const ruleCode = item.ruleCode ?? "VR_71";
+          const safeItemName = sanitizeActionDiagnosticToken(
+            item.legalName,
+            120
+          );
+          const safeBaseName = sanitizeActionDiagnosticToken(
+            baselineName.legalName,
+            120
+          );
           pushDiag(acc, {
             column: item.template === "B_05.01" ? "c0050" : "c0020",
             filePath: item.filePath,
             guidance: `Align the legal name for LEI "${lei}" across B_01.01, B_01.02, and B_05.01 to match the official GLEIF registry record (api.gleif.org).`,
-            message: `Cross-table LEI inconsistency for "${lei}": legal name "${item.legalName}" in ${item.template} (row ${item.rowNumber}) conflicts with "${baselineName.legalName}" in ${baselineName.template} (row ${baselineName.rowNumber}) (EBA ${ruleCode}).`,
+            message: `Cross-table LEI inconsistency for "${lei}": legal name "${safeItemName}" in ${item.template} (row ${item.rowNumber}) conflicts with "${safeBaseName}" in ${baselineName.template} (row ${baselineName.rowNumber}) (EBA ${ruleCode}).`,
             rowNumber: item.rowNumber,
             ruleCode,
             severity: "blocking",
@@ -5189,7 +5271,7 @@ const validateDqPlaceholders = (pkg, acc) => {
           continue;
         }
 
-        const displayVal = String(rawVal).trim();
+        const displayVal = sanitizeActionDiagnosticToken(rawVal, 96);
         placeholderCount += 1;
 
         pushDiag(acc, {

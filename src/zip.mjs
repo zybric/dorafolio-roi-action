@@ -11,6 +11,7 @@ import {
   MAX_SINGLE_FILE_BYTES,
   MAX_TOTAL_ATTACHMENT_ZIP_ENTRIES,
 } from "./constants.mjs";
+import { stripDiagnosticControlChars, truncateWellFormed } from "./utils.mjs";
 
 const ZIP_EOCD_SIGNATURE = 0x06_05_4b_50;
 const ZIP_CD_SIGNATURE = 0x02_01_4b_50;
@@ -23,6 +24,28 @@ const ZIP_DATA_DESCRIPTOR_FLAG = 0x0008;
 const ZIP_STRONG_ENCRYPTED_FLAG = 0x0040;
 const ZIP_UTF8_FLAG = 0x0800;
 const ZIP_WINZIP_AES_METHOD = 99;
+const ZIP_UNIX_FILE_TYPE_MASK = 0o17_0000;
+const ZIP_UNIX_SYMLINK_MODE = 0o12_0000;
+
+const FORBIDDEN_ZIP_UNIX_FILE_TYPES = new Map([
+  [ZIP_UNIX_SYMLINK_MODE, "symbolic link (S_IFLNK)"],
+  [0o01_0000, "FIFO/named pipe (S_IFIFO)"],
+  [0o02_0000, "character device (S_IFCHR)"],
+  [0o06_0000, "block device (S_IFBLK)"],
+  [0o14_0000, "socket (S_IFSOCK)"],
+]);
+
+const getForbiddenZipUnixFileType = (externalFileAttributes) => {
+  const upperMode = externalFileAttributes >>> 16;
+
+  if (upperMode === 0) {
+    return null;
+  }
+
+  const fileType = upperMode & ZIP_UNIX_FILE_TYPE_MASK;
+
+  return FORBIDDEN_ZIP_UNIX_FILE_TYPES.get(fileType) ?? null;
+};
 
 const ZIP_NAME_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 const ZIP_NAME_LATIN1_DECODER = new TextDecoder("latin1");
@@ -80,7 +103,7 @@ const findEocdOffset = (buffer) => {
 };
 
 const hasUnsafeZipPath = (entryName) => {
-  if (entryName.includes("\0")) {
+  if (entryName.includes("\0") || /[\p{Cc}\p{Cf}]/u.test(entryName)) {
     return true;
   }
 
@@ -238,6 +261,7 @@ export const readZipEntries = (
     const fileNameLength = buffer.readUInt16LE(cursor + 28);
     const extraLength = buffer.readUInt16LE(cursor + 30);
     const commentLength = buffer.readUInt16LE(cursor + 32);
+    const externalFileAttributes = buffer.readUInt32LE(cursor + 38);
     const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
 
     const nameStart = cursor + 46;
@@ -268,9 +292,19 @@ export const readZipEntries = (
 
     cursor = nameEnd + extraLength + commentLength;
 
+    const forbiddenUnixFileType = getForbiddenZipUnixFileType(
+      externalFileAttributes
+    );
+
+    if (forbiddenUnixFileType !== null) {
+      throw new Error(
+        `Error 103: Invalid ZIP archive: archive entry "${sanitizeZipInnerName(rawName, 120)}" is a forbidden Unix ${forbiddenUnixFileType}.`
+      );
+    }
+
     if (hasUnsafeZipPath(rawName)) {
       throw new Error(
-        `Security error: ZIP entry "${rawName}" attempts path traversal outside the archive root.`
+        `Security error: ZIP entry "${sanitizeZipInnerName(rawName, 120)}" attempts path traversal outside the archive root or contains forbidden control characters.`
       );
     }
 
@@ -520,14 +554,11 @@ export const readZipEntries = (
 };
 
 const sanitizeZipInnerName = (raw, maxLen = 80) => {
-  const cleaned = String(raw ?? "")
-    .replaceAll(/[\u0000-\u001F\u007F]/gu, " ")
+  const cleaned = stripDiagnosticControlChars(raw)
     .replaceAll(/\s+/gu, " ")
     .trim();
 
-  return cleaned.length > maxLen
-    ? `${cleaned.slice(0, maxLen - 3)}...`
-    : cleaned;
+  return truncateWellFormed(cleaned, maxLen);
 };
 
 const isLocalFileHeaderMagic = (bytes) =>
@@ -721,6 +752,7 @@ const parseAttachmentCdRecord = (
   const nameLen = buffer.readUInt16LE(cursor + 28);
   const extraLen = buffer.readUInt16LE(cursor + 30);
   const commentLen = buffer.readUInt16LE(cursor + 32);
+  const externalFileAttributes = buffer.readUInt32LE(cursor + 38);
   const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
   const nameStart = cursor + 46;
   const nameEnd = nameStart + nameLen;
@@ -757,6 +789,20 @@ const parseAttachmentCdRecord = (
     (cdFlags & ZIP_UTF8_FLAG) !== 0
       ? ZIP_NAME_UTF8_DECODER.decode(nameBytes)
       : ZIP_NAME_LATIN1_DECODER.decode(nameBytes);
+  const safeInnerName = sanitizeZipInnerName(rawName);
+  const forbiddenUnixFileType = getForbiddenZipUnixFileType(
+    externalFileAttributes
+  );
+
+  if (forbiddenUnixFileType !== null) {
+    return {
+      issue: {
+        detail: `Inner entry "${safeInnerName}" is a forbidden Unix ${forbiddenUnixFileType}.`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      },
+    };
+  }
 
   return {
     record: {
@@ -769,7 +815,7 @@ const parseAttachmentCdRecord = (
       nameBytes,
       nextCursor,
       rawName,
-      safeInnerName: sanitizeZipInnerName(rawName),
+      safeInnerName,
     },
   };
 };

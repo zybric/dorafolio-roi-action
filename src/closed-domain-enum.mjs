@@ -420,17 +420,17 @@ const cdeMakeTriStateBooleanSpec = (
 const CDE_B0601_CRITICALITY_SPEC = {
   allowedPrefixes: ["eba_BT", "eba_ZZ"],
   column: "c0050",
-  domainSummary: "criticality assessment (eba_BT:x28/x29 or eba_ZZ:x...)",
+  domainSummary: "criticality assessment (eba_BT:x28/x29/x21 or eba_ZZ:x...)",
   example: "eba_BT:x28",
   isValidMember: (prefix, member) =>
     prefix === "eba_BT"
-      ? CDE_VALID_EBA_BT_MEMBERS.has(member)
+      ? CDE_VALID_EBA_BT_TRI_STATE_MEMBERS.has(member)
       : cdeIsXNumericMember(member),
   resolveCanonicalMember: (prefix, rawMember) => {
     const lowered = rawMember.toLowerCase();
 
     if (prefix === "eba_BT") {
-      return CDE_VALID_EBA_BT_MEMBERS.has(lowered) ? lowered : null;
+      return CDE_VALID_EBA_BT_TRI_STATE_MEMBERS.has(lowered) ? lowered : null;
     }
 
     return cdeIsXNumericMember(lowered) ? lowered : null;
