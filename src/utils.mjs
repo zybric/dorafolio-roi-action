@@ -87,12 +87,171 @@ export const truncateWellFormed = (value, maxLength) => {
   return `${safe.slice(0, cut)}...`;
 };
 
-export const stripAnsiAndCsiSequences = (value) =>
-  toWellFormedSafe(value)
-    .replaceAll(/\u001B\[[0-?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/\u009B[0-?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)?/gu, "")
-    .replaceAll(/\u001B[@-Z\\\-_]/gu, "");
+const isC1SequenceIntroducer = (ch) =>
+  ch === 0x90 ||
+  ch === 0x98 ||
+  ch === 0x9b ||
+  ch === 0x9d ||
+  ch === 0x9e ||
+  ch === 0x9f;
+
+const skipControlString = (text, start, allowBel) => {
+  for (let pos = start; pos < text.length; pos += 1) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch > 0xff_ff) {
+      pos += 1;
+      continue;
+    }
+
+    if ((allowBel && ch === 0x07) || ch === 0x9c) {
+      return pos + 1;
+    }
+
+    if (ch === 0x1b) {
+      return pos + 1 < text.length && text.codePointAt(pos + 1) === 0x5c
+        ? pos + 2
+        : pos;
+    }
+
+    if (isC1SequenceIntroducer(ch) || ch === 0x0d || ch === 0x0a) {
+      return pos;
+    }
+  }
+
+  return text.length;
+};
+
+const skipCsiSequence = (text, start) => {
+  let pos = start;
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x30 || ch > 0x3f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x20 || ch > 0x2f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  if (pos < text.length) {
+    const finalCh = text.codePointAt(pos) ?? 0;
+
+    if (finalCh >= 0x40 && finalCh <= 0x7e) {
+      return pos + 1;
+    }
+  }
+
+  return start;
+};
+
+const skipNfEscSequence = (text, start) => {
+  let pos = start;
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x20 || ch > 0x2f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  if (pos < text.length) {
+    const finalCh = text.codePointAt(pos) ?? 0;
+
+    if (finalCh >= 0x40 && finalCh <= 0x7e) {
+      return pos + 1;
+    }
+  }
+
+  return null;
+};
+
+const skipEscSequence = (text, escIndex) => {
+  if (escIndex + 1 >= text.length) {
+    return escIndex + 1;
+  }
+
+  const next = text.codePointAt(escIndex + 1) ?? 0;
+
+  if (next === 0x5d) {
+    return skipControlString(text, escIndex + 2, true);
+  }
+
+  if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+    return skipControlString(text, escIndex + 2, false);
+  }
+
+  if (next === 0x5b) {
+    return skipCsiSequence(text, escIndex + 2);
+  }
+
+  if (next >= 0x20 && next <= 0x2f) {
+    return skipNfEscSequence(text, escIndex + 2) ?? escIndex + 1;
+  }
+
+  if ((next >= 0x40 && next <= 0x5a) || next === 0x5c) {
+    return escIndex + 2;
+  }
+
+  return escIndex + 1;
+};
+
+export const stripAnsiAndCsiSequences = (value) => {
+  const safe = toWellFormedSafe(value);
+  let result = "";
+  let chunkStart = 0;
+  let index = 0;
+
+  while (index < safe.length) {
+    const ch = safe.codePointAt(index) ?? 0;
+
+    if (ch > 0xff_ff) {
+      index += 2;
+      continue;
+    }
+
+    let skipEnd = null;
+
+    if (ch === 0x1b) {
+      skipEnd = skipEscSequence(safe, index);
+    } else if (ch === 0x9d) {
+      skipEnd = skipControlString(safe, index + 1, true);
+    } else if (ch === 0x90 || ch === 0x98 || ch === 0x9e || ch === 0x9f) {
+      skipEnd = skipControlString(safe, index + 1, false);
+    } else if (ch === 0x9b) {
+      skipEnd = skipCsiSequence(safe, index + 1);
+    }
+
+    if (skipEnd === null) {
+      index += 1;
+      continue;
+    }
+
+    result += safe.slice(chunkStart, index);
+    index = skipEnd;
+    chunkStart = skipEnd;
+  }
+
+  if (chunkStart === 0) {
+    return safe;
+  }
+
+  return result + safe.slice(chunkStart);
+};
 
 export const stripDiagnosticControlChars = (value) =>
   stripAnsiAndCsiSequences(value)

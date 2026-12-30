@@ -16,8 +16,12 @@ import { stripDiagnosticControlChars, truncateWellFormed } from "./utils.mjs";
 const ZIP_EOCD_SIGNATURE = 0x06_05_4b_50;
 const ZIP_CD_SIGNATURE = 0x02_01_4b_50;
 const ZIP_LFH_SIGNATURE = 0x04_03_4b_50;
+const ZIP_DATA_DESCRIPTOR_SIGNATURE = 0x08_07_4b_50;
 const ZIP64_LOCATOR_SIGNATURE = 0x07_06_4b_50;
+const ZIP64_EOCD_SIGNATURE = 0x06_06_4b_50;
 const ZIP64_EXTRA_ID = 0x0001;
+const UINT16_MAX = 0xff_ff;
+const UINT32_MAX = 0xff_ff_ff_ff;
 const ZIP_MAX_COMMENT_LENGTH = 65_535;
 const ZIP_ENCRYPTED_FLAG = 0x0001;
 const ZIP_DATA_DESCRIPTOR_FLAG = 0x0008;
@@ -47,8 +51,268 @@ const getForbiddenZipUnixFileType = (externalFileAttributes) => {
   return FORBIDDEN_ZIP_UNIX_FILE_TYPES.get(fileType) ?? null;
 };
 
-const ZIP_NAME_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
-const ZIP_NAME_LATIN1_DECODER = new TextDecoder("latin1");
+const ZIP_NAME_UTF8_STRICT_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const ZIP_NAME_UTF8_LENIENT_DECODER = new TextDecoder("utf-8", {
+  fatal: false,
+  ignoreBOM: true,
+});
+
+const decodeZipNameLatin1 = (bytes) =>
+  Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+    "latin1"
+  );
+
+const decodeZipEntryName = (bytes, isUtf8) => {
+  if (!isUtf8) {
+    return { invalidUtf8: false, rawName: decodeZipNameLatin1(bytes) };
+  }
+
+  try {
+    return {
+      invalidUtf8: false,
+      rawName: ZIP_NAME_UTF8_STRICT_DECODER.decode(bytes),
+    };
+  } catch {
+    return {
+      invalidUtf8: true,
+      rawName: ZIP_NAME_UTF8_LENIENT_DECODER.decode(bytes),
+    };
+  }
+};
+
+const readU64Safe = (buffer, offset) => {
+  const low = buffer.readUInt32LE(offset);
+  const high = buffer.readUInt32LE(offset + 4);
+
+  if (high > 0x00_1f_ff_ff) {
+    throw createArchiveLimitError(
+      "Archive ZIP64 offset or size exceeds safe integer bounds."
+    );
+  }
+
+  return high * 4_294_967_296 + low;
+};
+
+const hasZip64NonSentinelMismatch = (std, z64) =>
+  (std.diskNumber !== UINT16_MAX && std.diskNumber !== z64.diskNumber) ||
+  (std.cdStartDisk !== UINT16_MAX && std.cdStartDisk !== z64.cdStartDisk) ||
+  (std.diskEntries !== UINT16_MAX && std.diskEntries !== z64.diskEntries) ||
+  (std.totalEntries !== UINT16_MAX && std.totalEntries !== z64.totalEntries) ||
+  (std.cdSize !== UINT32_MAX && std.cdSize !== z64.cdSize) ||
+  (std.cdOffset !== UINT32_MAX && std.cdOffset !== z64.cdOffset);
+
+const resolveOuterZip64Eocd = (buffer, eocdOffset, std) => {
+  const zip64LocatorOffset = eocdOffset - 20;
+  const locatorStartDisk = buffer.readUInt32LE(zip64LocatorOffset + 4);
+  const zip64EocdOffset = readU64Safe(buffer, zip64LocatorOffset + 8);
+  const locatorTotalDisks = buffer.readUInt32LE(zip64LocatorOffset + 16);
+
+  if (locatorStartDisk !== 0 || locatorTotalDisks > 1) {
+    throw new Error(
+      `Error 103: Multi-disk ZIP64 archive is not supported (start disk ${locatorStartDisk}, total disks ${locatorTotalDisks}).`
+    );
+  }
+
+  if (
+    zip64EocdOffset + 56 > buffer.byteLength ||
+    buffer.readUInt32LE(zip64EocdOffset) !== ZIP64_EOCD_SIGNATURE
+  ) {
+    throw new Error(
+      `Error 103: Invalid ZIP64 archive: ZIP64 EOCD Locator at byte ${zip64LocatorOffset} points to an invalid ZIP64 EOCD record offset (${zip64EocdOffset}).`
+    );
+  }
+
+  const zip64EocdRecordSize = readU64Safe(buffer, zip64EocdOffset + 4);
+  const zip64EocdEnd = zip64EocdOffset + 12 + zip64EocdRecordSize;
+
+  if (zip64EocdRecordSize < 44 || zip64EocdEnd !== zip64LocatorOffset) {
+    throw new Error(
+      `Error 103: Invalid ZIP64 archive: ZIP64 End of Central Directory record ends at byte ${zip64EocdEnd} instead of ZIP64 EOCD Locator offset ${zip64LocatorOffset}.`
+    );
+  }
+
+  const z64 = {
+    cdOffset: readU64Safe(buffer, zip64EocdOffset + 48),
+    cdSize: readU64Safe(buffer, zip64EocdOffset + 40),
+    cdStartDisk: buffer.readUInt32LE(zip64EocdOffset + 20),
+    diskEntries: readU64Safe(buffer, zip64EocdOffset + 24),
+    diskNumber: buffer.readUInt32LE(zip64EocdOffset + 16),
+    totalEntries: readU64Safe(buffer, zip64EocdOffset + 32),
+  };
+
+  if (z64.diskNumber !== 0 || z64.cdStartDisk !== 0) {
+    throw new Error(
+      `Error 103: Multi-disk ZIP64 archive is not supported (disk ${z64.diskNumber}, CD start disk ${z64.cdStartDisk}).`
+    );
+  }
+
+  if (hasZip64NonSentinelMismatch(std, z64)) {
+    throw new Error(
+      "Error 103: Invalid ZIP64 archive: ZIP64 End of Central Directory disagrees with non-sentinel standard EOCD fields (dual-CD ZIP64 polyglot archive)."
+    );
+  }
+
+  return {
+    cdOffset: z64.cdOffset,
+    cdSize: z64.cdSize,
+    diskEntries: z64.diskEntries,
+    expectedCdEnd: zip64EocdOffset,
+    totalEntries: z64.totalEntries,
+  };
+};
+
+const applyZip64ExtraFields = (buffer, extraStart, extraLen, sizes) => {
+  let cursor = extraStart;
+  const extraEnd = extraStart + extraLen;
+
+  while (cursor + 4 <= extraEnd) {
+    const headerId = buffer.readUInt16LE(cursor);
+    const dataSize = buffer.readUInt16LE(cursor + 2);
+    const fieldStart = cursor + 4;
+    const fieldEnd = fieldStart + dataSize;
+
+    if (fieldEnd > extraEnd) {
+      return false;
+    }
+
+    if (headerId === ZIP64_EXTRA_ID) {
+      let fieldCursor = fieldStart;
+
+      if (
+        sizes.uncompressedSize === UINT32_MAX &&
+        fieldCursor + 8 <= fieldEnd
+      ) {
+        sizes.uncompressedSize = readU64Safe(buffer, fieldCursor);
+        fieldCursor += 8;
+      }
+
+      if (sizes.compressedSize === UINT32_MAX && fieldCursor + 8 <= fieldEnd) {
+        sizes.compressedSize = readU64Safe(buffer, fieldCursor);
+        fieldCursor += 8;
+      }
+
+      if (
+        sizes.localHeaderOffset === UINT32_MAX &&
+        fieldCursor + 8 <= fieldEnd
+      ) {
+        sizes.localHeaderOffset = readU64Safe(buffer, fieldCursor);
+      }
+
+      return true;
+    }
+
+    cursor = fieldEnd;
+  }
+
+  return false;
+};
+
+const matchesU64 = (buffer, offset, expected) => {
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    return false;
+  }
+
+  const expectedHigh = Math.floor(expected / 4_294_967_296);
+  const expectedLow = expected - expectedHigh * 4_294_967_296;
+
+  return (
+    buffer.readUInt32LE(offset) === expectedLow &&
+    buffer.readUInt32LE(offset + 4) === expectedHigh
+  );
+};
+
+const isMatchingDataDescriptor = (buffer, offset, length, span, allowZip64) => {
+  if (offset + length > buffer.byteLength) {
+    return false;
+  }
+
+  if (length === 12) {
+    return (
+      buffer.readUInt32LE(offset) === span.cdCrc32 &&
+      buffer.readUInt32LE(offset + 4) === span.cdCompressedSize &&
+      buffer.readUInt32LE(offset + 8) === span.cdUncompressedSize
+    );
+  }
+
+  if (length === 16) {
+    return (
+      buffer.readUInt32LE(offset) === ZIP_DATA_DESCRIPTOR_SIGNATURE &&
+      buffer.readUInt32LE(offset + 4) === span.cdCrc32 &&
+      buffer.readUInt32LE(offset + 8) === span.cdCompressedSize &&
+      buffer.readUInt32LE(offset + 12) === span.cdUncompressedSize
+    );
+  }
+
+  if (allowZip64 && length === 20) {
+    return (
+      buffer.readUInt32LE(offset) === span.cdCrc32 &&
+      matchesU64(buffer, offset + 4, span.cdCompressedSize) &&
+      matchesU64(buffer, offset + 12, span.cdUncompressedSize)
+    );
+  }
+
+  if (allowZip64 && length === 24) {
+    return (
+      buffer.readUInt32LE(offset) === ZIP_DATA_DESCRIPTOR_SIGNATURE &&
+      buffer.readUInt32LE(offset + 4) === span.cdCrc32 &&
+      matchesU64(buffer, offset + 8, span.cdCompressedSize) &&
+      matchesU64(buffer, offset + 16, span.cdUncompressedSize)
+    );
+  }
+
+  return false;
+};
+
+const validateZipEntryLayout = (buffer, spans, cdOffset, allowZip64) => {
+  if (spans.length === 0) {
+    if (cdOffset !== 0) {
+      return `Leading ${cdOffset} byte(s) before Central Directory (SFX prefix / prepended payload) are forbidden.`;
+    }
+
+    return null;
+  }
+
+  const sorted = [...spans].toSorted(
+    (a, b) => a.start - b.start || a.dataEnd - b.dataEnd
+  );
+
+  if (sorted[0].start !== 0) {
+    return `Leading ${sorted[0].start} byte(s) before first Local File Header (SFX prefix / prepended payload) are forbidden.`;
+  }
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const current = sorted[i];
+    const nextStart = i + 1 < sorted.length ? sorted[i + 1].start : cdOffset;
+
+    if (nextStart < current.dataEnd) {
+      return `Overlapping Local File Header or payload bytes detected at byte ${nextStart} (previous entry ends at byte ${current.dataEnd}).`;
+    }
+
+    const gapLen = nextStart - current.dataEnd;
+
+    if (gapLen === 0) {
+      continue;
+    }
+
+    if (
+      !current.hasDataDescriptor ||
+      !isMatchingDataDescriptor(
+        buffer,
+        current.dataEnd,
+        gapLen,
+        current,
+        allowZip64
+      )
+    ) {
+      return `Unaccounted ${gapLen} inter-entry gap byte(s) detected between byte ${current.dataEnd} and byte ${nextStart}.`;
+    }
+  }
+
+  return null;
+};
 
 const ZIP_CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -103,7 +367,10 @@ const findEocdOffset = (buffer) => {
 };
 
 const hasUnsafeZipPath = (entryName) => {
-  if (entryName.includes("\0") || /[\p{Cc}\p{Cf}]/u.test(entryName)) {
+  if (
+    entryName.includes("\0") ||
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(entryName)
+  ) {
     return true;
   }
 
@@ -189,31 +456,53 @@ export const readZipEntries = (
     );
   }
 
-  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
-  const cdStartDisk = buffer.readUInt16LE(eocdOffset + 6);
-  const diskEntries = buffer.readUInt16LE(eocdOffset + 8);
-  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
-  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
-
-  if (diskNumber !== 0 || cdStartDisk !== 0) {
-    throw new Error("Multi-disk ZIP archives are not supported.");
-  }
+  const stdEocd = {
+    cdOffset: buffer.readUInt32LE(eocdOffset + 16),
+    cdSize: buffer.readUInt32LE(eocdOffset + 12),
+    cdStartDisk: buffer.readUInt16LE(eocdOffset + 6),
+    diskEntries: buffer.readUInt16LE(eocdOffset + 8),
+    diskNumber: buffer.readUInt16LE(eocdOffset + 4),
+    totalEntries: buffer.readUInt16LE(eocdOffset + 10),
+  };
 
   const hasZip64Locator =
     eocdOffset >= 20 &&
     buffer.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIGNATURE;
 
-  if (
-    hasZip64Locator ||
-    diskEntries === 0xffff ||
-    totalEntries === 0xffff ||
-    cdSize === 0xffff_ffff ||
-    cdOffset === 0xffff_ffff
-  ) {
-    throw new Error(
-      "Error 103: ZIP64 archives are not supported for DORA RoI packages."
-    );
+  let diskEntries;
+  let totalEntries;
+  let cdSize;
+  let cdOffset;
+  let expectedCdEnd;
+
+  if (hasZip64Locator) {
+    const resolved = resolveOuterZip64Eocd(buffer, eocdOffset, stdEocd);
+    diskEntries = resolved.diskEntries;
+    totalEntries = resolved.totalEntries;
+    cdSize = resolved.cdSize;
+    cdOffset = resolved.cdOffset;
+    expectedCdEnd = resolved.expectedCdEnd;
+  } else {
+    if (stdEocd.diskNumber !== 0 || stdEocd.cdStartDisk !== 0) {
+      throw new Error("Multi-disk ZIP archives are not supported.");
+    }
+
+    if (
+      stdEocd.diskEntries === UINT16_MAX ||
+      stdEocd.totalEntries === UINT16_MAX ||
+      stdEocd.cdSize === UINT32_MAX ||
+      stdEocd.cdOffset === UINT32_MAX
+    ) {
+      throw new Error(
+        "Error 103: Invalid ZIP64 archive: EOCD contains ZIP64 sentinel values without a valid ZIP64 EOCD Locator."
+      );
+    }
+
+    diskEntries = stdEocd.diskEntries;
+    totalEntries = stdEocd.totalEntries;
+    cdSize = stdEocd.cdSize;
+    cdOffset = stdEocd.cdOffset;
+    expectedCdEnd = eocdOffset;
   }
 
   if (diskEntries !== totalEntries) {
@@ -230,13 +519,14 @@ export const readZipEntries = (
 
   const cdEnd = cdOffset + cdSize;
 
-  if (cdOffset > buffer.byteLength || cdEnd !== eocdOffset) {
+  if (cdOffset > buffer.byteLength || cdEnd !== expectedCdEnd) {
     throw new Error(
-      `Error 103: Invalid ZIP archive: Central Directory end (${cdEnd}) does not match EOCD offset (${eocdOffset}), indicating hidden or shifted bytes.`
+      `Error 103: Invalid ZIP archive: Central Directory end (${cdEnd}) does not match EOCD offset (${expectedCdEnd}), indicating hidden or shifted bytes.`
     );
   }
 
   const entries = [];
+  const entrySpans = [];
   let cursor = cdOffset;
   let totalUncompressed = 0;
 
@@ -256,13 +546,15 @@ export const readZipEntries = (
     const flags = buffer.readUInt16LE(cursor + 8);
     const compressionMethod = buffer.readUInt16LE(cursor + 10);
     const cdCrc32 = buffer.readUInt32LE(cursor + 16);
-    const compressedSize = buffer.readUInt32LE(cursor + 20);
-    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const cdSizes = {
+      compressedSize: buffer.readUInt32LE(cursor + 20),
+      localHeaderOffset: buffer.readUInt32LE(cursor + 42),
+      uncompressedSize: buffer.readUInt32LE(cursor + 24),
+    };
     const fileNameLength = buffer.readUInt16LE(cursor + 28);
     const extraLength = buffer.readUInt16LE(cursor + 30);
     const commentLength = buffer.readUInt16LE(cursor + 32);
     const externalFileAttributes = buffer.readUInt32LE(cursor + 38);
-    const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
 
     const nameStart = cursor + 46;
     const nameEnd = nameStart + fileNameLength;
@@ -273,24 +565,45 @@ export const readZipEntries = (
       );
     }
 
-    if (
-      compressedSize === 0xffff_ffff ||
-      uncompressedSize === 0xffff_ffff ||
-      localHeaderOffset === 0xffff_ffff ||
-      hasZip64ExtraField(buffer, nameEnd, extraLength)
-    ) {
-      throw new Error(
-        "Error 103: ZIP64 archives are not supported for DORA RoI packages."
+    const hasCdSentinel =
+      cdSizes.compressedSize === UINT32_MAX ||
+      cdSizes.uncompressedSize === UINT32_MAX ||
+      cdSizes.localHeaderOffset === UINT32_MAX;
+
+    if (hasCdSentinel) {
+      const resolvedZ64 = applyZip64ExtraFields(
+        buffer,
+        nameEnd,
+        extraLength,
+        cdSizes
       );
+
+      if (
+        !resolvedZ64 ||
+        cdSizes.compressedSize === UINT32_MAX ||
+        cdSizes.uncompressedSize === UINT32_MAX ||
+        cdSizes.localHeaderOffset === UINT32_MAX
+      ) {
+        throw new Error(
+          "Error 103: Invalid ZIP64 archive: missing or truncated ZIP64 extra field for sentinel Central Directory values."
+        );
+      }
     }
 
+    const { compressedSize, localHeaderOffset, uncompressedSize } = cdSizes;
     const nameBytes = buffer.subarray(nameStart, nameEnd);
-    const rawName =
-      (flags & ZIP_UTF8_FLAG) !== 0
-        ? ZIP_NAME_UTF8_DECODER.decode(nameBytes)
-        : ZIP_NAME_LATIN1_DECODER.decode(nameBytes);
+    const isUtf8Name = (flags & ZIP_UTF8_FLAG) !== 0;
+    const decodedName = decodeZipEntryName(nameBytes, isUtf8Name);
+    const { rawName } = decodedName;
+    const safeName = sanitizeZipInnerName(rawName, 120);
 
     cursor = nameEnd + extraLength + commentLength;
+
+    if (decodedName.invalidUtf8) {
+      throw new Error(
+        `Error 103: Invalid ZIP archive: entry "${safeName}" declares UTF-8 filename flag (bit 11) but contains invalid UTF-8 bytes.`
+      );
+    }
 
     const forbiddenUnixFileType = getForbiddenZipUnixFileType(
       externalFileAttributes
@@ -298,13 +611,13 @@ export const readZipEntries = (
 
     if (forbiddenUnixFileType !== null) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: archive entry "${sanitizeZipInnerName(rawName, 120)}" is a forbidden Unix ${forbiddenUnixFileType}.`
+        `Error 103: Invalid ZIP archive: archive entry "${safeName}" is a forbidden Unix ${forbiddenUnixFileType}.`
       );
     }
 
     if (hasUnsafeZipPath(rawName)) {
       throw new Error(
-        `Security error: ZIP entry "${sanitizeZipInnerName(rawName, 120)}" attempts path traversal outside the archive root or contains forbidden control characters.`
+        `Security error: ZIP entry "${safeName}" attempts path traversal outside the archive root or contains forbidden control characters.`
       );
     }
 
@@ -316,7 +629,7 @@ export const readZipEntries = (
         (compressionMethod === 0 && compressedSize > maxSingleFileBytes))
     ) {
       throw createArchiveLimitError(
-        `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+        `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
       );
     }
 
@@ -335,13 +648,13 @@ export const readZipEntries = (
 
     if (localHeaderOffset + 30 > buffer.byteLength) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: local header offset out of bounds for "${rawName}".`
+        `Error 103: Invalid ZIP archive: local header offset out of bounds for "${safeName}".`
       );
     }
 
     if (buffer.readUInt32LE(localHeaderOffset) !== ZIP_LFH_SIGNATURE) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: invalid Local File Header signature for "${rawName}".`
+        `Error 103: Invalid ZIP archive: invalid Local File Header signature for "${safeName}".`
       );
     }
 
@@ -353,14 +666,16 @@ export const readZipEntries = (
     if (cdEncrypted || lfhEncrypted) {
       throw new Error(
         cdEncrypted === lfhEncrypted
-          ? `Error 103: Invalid ZIP archive: entry "${rawName}" is encrypted (general-purpose bit 0/6 or WinZip AES method 99); encrypted archives are forbidden.`
-          : `Error 103: Invalid ZIP archive: header encryption mismatch between Local File Header and Central Directory for "${rawName}".`
+          ? `Error 103: Invalid ZIP archive: entry "${safeName}" is encrypted (general-purpose bit 0/6 or WinZip AES method 99); encrypted archives are forbidden.`
+          : `Error 103: Invalid ZIP archive: header encryption mismatch between Local File Header and Central Directory for "${safeName}".`
       );
     }
 
     const lfhCrc32 = buffer.readUInt32LE(localHeaderOffset + 14);
-    const lfhCompressedSize = buffer.readUInt32LE(localHeaderOffset + 18);
-    const lfhUncompressedSize = buffer.readUInt32LE(localHeaderOffset + 22);
+    const lfhSizes = {
+      compressedSize: buffer.readUInt32LE(localHeaderOffset + 18),
+      uncompressedSize: buffer.readUInt32LE(localHeaderOffset + 22),
+    };
     const lfhNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
     const lfhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
     const lfhNameStart = localHeaderOffset + 30;
@@ -370,23 +685,38 @@ export const readZipEntries = (
 
     if (dataStart > buffer.byteLength || dataEnd > buffer.byteLength) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: compressed payload out of bounds for "${rawName}".`
+        `Error 103: Invalid ZIP archive: compressed payload out of bounds for "${safeName}".`
       );
     }
 
     if (
-      lfhCompressedSize === 0xffff_ffff ||
-      lfhUncompressedSize === 0xffff_ffff ||
-      hasZip64ExtraField(buffer, lfhExtraStart, lfhExtraLen)
+      lfhSizes.compressedSize === UINT32_MAX ||
+      lfhSizes.uncompressedSize === UINT32_MAX
     ) {
-      throw new Error(
-        "Error 103: ZIP64 archives are not supported for DORA RoI packages."
+      const resolvedLfhZ64 = applyZip64ExtraFields(
+        buffer,
+        lfhExtraStart,
+        lfhExtraLen,
+        lfhSizes
       );
+
+      if (
+        !resolvedLfhZ64 ||
+        lfhSizes.compressedSize === UINT32_MAX ||
+        lfhSizes.uncompressedSize === UINT32_MAX
+      ) {
+        throw new Error(
+          `Error 103: Invalid ZIP64 archive: missing or truncated Local File Header ZIP64 extra field for "${safeName}".`
+        );
+      }
     }
+
+    const lfhCompressedSize = lfhSizes.compressedSize;
+    const lfhUncompressedSize = lfhSizes.uncompressedSize;
 
     if (lfhMethod !== compressionMethod) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header compression method mismatch for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header compression method mismatch for "${safeName}".`
       );
     }
 
@@ -397,7 +727,15 @@ export const readZipEntries = (
 
     if (Buffer.compare(lfhNameBytes, nameBytes) !== 0) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header filename does not match Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header filename does not match Central Directory for "${safeName}".`
+      );
+    }
+
+    const lfhIsUtf8 = (lfhFlags & ZIP_UTF8_FLAG) !== 0;
+
+    if (lfhIsUtf8 !== isUtf8Name) {
+      throw new Error(
+        `Error 103: Invalid ZIP archive: Local File Header UTF-8 flag (bit 11) disagrees with Central Directory for "${safeName}".`
       );
     }
 
@@ -406,9 +744,18 @@ export const readZipEntries = (
 
     if (lfhHasDataDescriptor !== cdHasDataDescriptor) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header data-descriptor flag (bit 3) disagrees with Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header data-descriptor flag (bit 3) disagrees with Central Directory for "${safeName}".`
       );
     }
+
+    entrySpans.push({
+      cdCompressedSize: compressedSize,
+      cdCrc32,
+      cdUncompressedSize: uncompressedSize,
+      dataEnd,
+      hasDataDescriptor: cdHasDataDescriptor,
+      start: localHeaderOffset,
+    });
 
     if (lfhHasDataDescriptor) {
       const allZero =
@@ -420,7 +767,7 @@ export const readZipEntries = (
 
       if (!allZero && !allMatchCd) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: Local File Header with data-descriptor bit 3 carries non-zero metadata disagreeing with Central Directory for "${rawName}".`
+          `Error 103: Invalid ZIP archive: Local File Header with data-descriptor bit 3 carries non-zero metadata disagreeing with Central Directory for "${safeName}".`
         );
       }
     } else if (
@@ -429,7 +776,7 @@ export const readZipEntries = (
       lfhCrc32 !== cdCrc32
     ) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header metadata mismatch against Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header metadata mismatch against Central Directory for "${safeName}".`
       );
     }
 
@@ -444,7 +791,7 @@ export const readZipEntries = (
         (compressionMethod !== 0 && compressionMethod !== 8)
       ) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: directory entry "${rawName}" carries non-zero payload or invalid metadata.`
+          `Error 103: Invalid ZIP archive: directory entry "${safeName}" carries non-zero payload or invalid metadata.`
         );
       }
 
@@ -463,7 +810,7 @@ export const readZipEntries = (
     if (compressionMethod === 0) {
       if (compressedSize !== uncompressedSize) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: stored entry "${rawName}" compressed size (${compressedSize}) does not match declared uncompressed size (${uncompressedSize}).`
+          `Error 103: Invalid ZIP archive: stored entry "${safeName}" compressed size (${compressedSize}) does not match declared uncompressed size (${uncompressedSize}).`
         );
       }
 
@@ -489,7 +836,7 @@ export const readZipEntries = (
           }
 
           throw createArchiveLimitError(
-            `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+            `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
           );
         }
 
@@ -498,7 +845,7 @@ export const readZipEntries = (
 
       if (inflatedResult.engine.bytesWritten !== compressedSlice.byteLength) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: trailing bytes after deflate stream in "${rawName}" (consumed ${inflatedResult.engine.bytesWritten} of ${compressedSlice.byteLength} bytes).`
+          `Error 103: Invalid ZIP archive: trailing bytes after deflate stream in "${safeName}" (consumed ${inflatedResult.engine.bytesWritten} of ${compressedSlice.byteLength} bytes).`
         );
       }
 
@@ -509,13 +856,13 @@ export const readZipEntries = (
       );
     } else {
       throw new Error(
-        `Unsupported ZIP compression method ${compressionMethod} for "${rawName}". Only stored (0) and deflate (8) are supported.`
+        `Unsupported ZIP compression method ${compressionMethod} for "${safeName}". Only stored (0) and deflate (8) are supported.`
       );
     }
 
     if (data.byteLength > maxSingleFileBytes) {
       throw createArchiveLimitError(
-        `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+        `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
       );
     }
 
@@ -527,7 +874,7 @@ export const readZipEntries = (
 
     if (data.byteLength !== uncompressedSize) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: actual decompressed size (${data.byteLength}) does not match declared uncompressed size (${uncompressedSize}) for "${rawName}".`
+        `Error 103: Invalid ZIP archive: actual decompressed size (${data.byteLength}) does not match declared uncompressed size (${uncompressedSize}) for "${safeName}".`
       );
     }
 
@@ -535,7 +882,7 @@ export const readZipEntries = (
 
     if (actualCrc32 !== cdCrc32) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: CRC32 mismatch for "${rawName}" (expected 0x${cdCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}).`
+        `Error 103: Invalid ZIP archive: CRC32 mismatch for "${safeName}" (expected 0x${cdCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}).`
       );
     }
 
@@ -548,6 +895,17 @@ export const readZipEntries = (
     throw new Error(
       `Error 103: Invalid ZIP archive: Central Directory parsed byte range (${cursor - cdOffset} bytes) disagrees with declared Central Directory size (${cdSize} bytes).`
     );
+  }
+
+  const layoutError = validateZipEntryLayout(
+    buffer,
+    entrySpans,
+    cdOffset,
+    true
+  );
+
+  if (layoutError !== null) {
+    throw new Error(`Error 103: Invalid ZIP archive: ${layoutError}`);
   }
 
   return entries;
@@ -568,7 +926,7 @@ const isLocalFileHeaderMagic = (bytes) =>
   bytes[2] === 0x03 &&
   bytes[3] === 0x04;
 
-const hasInnerZipMagicSignature = (bytes) =>
+export const hasInnerZipMagicSignature = (bytes) =>
   bytes.byteLength >= 4 &&
   bytes[0] === 0x50 &&
   bytes[1] === 0x4b &&
@@ -785,11 +1143,21 @@ const parseAttachmentCdRecord = (
   }
 
   const nameBytes = buffer.subarray(nameStart, nameEnd);
-  const rawName =
-    (cdFlags & ZIP_UTF8_FLAG) !== 0
-      ? ZIP_NAME_UTF8_DECODER.decode(nameBytes)
-      : ZIP_NAME_LATIN1_DECODER.decode(nameBytes);
+  const isUtf8Name = (cdFlags & ZIP_UTF8_FLAG) !== 0;
+  const decodedName = decodeZipEntryName(nameBytes, isUtf8Name);
+  const { rawName } = decodedName;
   const safeInnerName = sanitizeZipInnerName(rawName);
+
+  if (decodedName.invalidUtf8) {
+    return {
+      issue: {
+        detail: `Inner entry "${safeInnerName}" declares UTF-8 filename flag (bit 11) but contains invalid UTF-8 bytes.`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      },
+    };
+  }
+
   const forbiddenUnixFileType = getForbiddenZipUnixFileType(
     externalFileAttributes
   );
@@ -856,6 +1224,7 @@ const inspectAttachmentEntryPayload = ({
   normalizedPath,
   record,
   remainingBytes,
+  requireOoxmlXlsx,
 }) => {
   const effectiveRemainingBytes = Math.min(
     remainingBytes,
@@ -1014,7 +1383,9 @@ const inspectAttachmentEntryPayload = ({
 
   if (hasInnerZipMagicSignature(data)) {
     const isInnerXlsxCandidate =
-      depth === 0 && /\.xlsx$/iu.test(record.rawName.trim());
+      !requireOoxmlXlsx &&
+      depth === 0 &&
+      /\.xlsx$/iu.test(record.rawName.trim());
 
     if (isInnerXlsxCandidate && isLocalFileHeaderMagic(data)) {
       const xlsxIssues = inspectAttachmentZipBytes(
@@ -1055,6 +1426,7 @@ const inspectSingleAttachmentEntry = ({
   normalizedPath,
   record,
   remainingBytes,
+  requireOoxmlXlsx,
 }) => {
   if (hasUnsafeZipPath(record.rawName)) {
     return {
@@ -1139,6 +1511,8 @@ const inspectSingleAttachmentEntry = ({
   }
 
   const lfhNameBytes = buffer.subarray(lfhNameStart, lfhExtraStart);
+  const lfhIsUtf8 = (lfhFlags & ZIP_UTF8_FLAG) !== 0;
+  const cdIsUtf8 = (record.cdFlags & ZIP_UTF8_FLAG) !== 0;
   const lfhHasDataDescriptor = (lfhFlags & ZIP_DATA_DESCRIPTOR_FLAG) !== 0;
   const cdHasDataDescriptor = (record.cdFlags & ZIP_DATA_DESCRIPTOR_FLAG) !== 0;
   const lfhDataDescriptorValid =
@@ -1150,6 +1524,7 @@ const inspectSingleAttachmentEntry = ({
   if (
     Buffer.compare(lfhNameBytes, record.nameBytes) !== 0 ||
     lfhMethod !== record.cdMethod ||
+    lfhIsUtf8 !== cdIsUtf8 ||
     lfhHasDataDescriptor !== cdHasDataDescriptor ||
     (lfhHasDataDescriptor
       ? !lfhDataDescriptorValid
@@ -1167,6 +1542,15 @@ const inspectSingleAttachmentEntry = ({
     };
   }
 
+  const span = {
+    cdCompressedSize: record.cdCompressedSize,
+    cdCrc32: record.cdCrc32,
+    cdUncompressedSize: record.cdUncompressedSize,
+    dataEnd,
+    hasDataDescriptor: cdHasDataDescriptor,
+    start: localHeaderOffset,
+  };
+
   if (record.rawName.endsWith("/") || record.rawName.endsWith("\\")) {
     return {
       actualBytesCount: 0,
@@ -1177,6 +1561,7 @@ const inspectSingleAttachmentEntry = ({
         normalizedPath,
         record,
       }),
+      span,
     };
   }
 
@@ -1188,17 +1573,21 @@ const inspectSingleAttachmentEntry = ({
         kind: "nested_zip",
         path: normalizedPath,
       },
+      span,
     };
   }
 
-  return inspectAttachmentEntryPayload({
+  const payloadResult = inspectAttachmentEntryPayload({
     budget,
     compressedSlice: buffer.subarray(dataStart, dataEnd),
     depth,
     normalizedPath,
     record,
     remainingBytes,
+    requireOoxmlXlsx,
   });
+
+  return { ...payloadResult, span };
 };
 
 export const inspectAttachmentZipBytes = (
@@ -1270,6 +1659,7 @@ export const inspectAttachmentZipBytes = (
   let totalUncompressed = 0;
   let hasContentTypesXml = false;
   let hasXlWorkbookXml = false;
+  const entrySpans = [];
 
   for (let i = 0; i < totalEntries; i += 1) {
     const parsed = parseAttachmentCdRecord(
@@ -1294,10 +1684,15 @@ export const inspectAttachmentZipBytes = (
       normalizedPath,
       record,
       remainingBytes: MAX_ATTACHMENT_ZIP_UNCOMPRESSED_BYTES - totalUncompressed,
+      requireOoxmlXlsx,
     });
 
     if (entryResult.issue) {
       return [entryResult.issue];
+    }
+
+    if (entryResult.span) {
+      entrySpans.push(entryResult.span);
     }
 
     if (!record.rawName.endsWith("/") && !record.rawName.endsWith("\\")) {
@@ -1324,12 +1719,31 @@ export const inspectAttachmentZipBytes = (
     ];
   }
 
+  const layoutError = validateZipEntryLayout(
+    buffer,
+    entrySpans,
+    cdOffset,
+    false
+  );
+
+  if (layoutError !== null) {
+    return [
+      {
+        detail: `Attachment ZIP layout error: ${layoutError}`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      },
+    ];
+  }
+
   if (requireOoxmlXlsx && (!hasContentTypesXml || !hasXlWorkbookXml)) {
     return [
       {
         detail:
-          "Inner .xlsx entry begins with a ZIP signature but lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); disguised nested ZIPs are forbidden.",
-        kind: "nested_zip",
+          depth === 0
+            ? "Attachment .xlsx file lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); malformed or disguised ZIP archives are forbidden."
+            : "Inner .xlsx entry begins with a ZIP signature but lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); disguised nested ZIPs are forbidden.",
+        kind: depth === 0 ? "malformed_or_hostile_zip" : "nested_zip",
         path: normalizedPath,
       },
     ];

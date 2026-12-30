@@ -278,6 +278,10 @@ const readBoundedGleifJsonResponse = async (response) => {
         const chunk =
           value instanceof Uint8Array ? value : new Uint8Array(value);
 
+        if (chunk.byteLength === 0) {
+          continue;
+        }
+
         if (totalBytes + chunk.byteLength > MAX_GLEIF_RESPONSE_BYTES) {
           await reader.cancel().catch(() => {});
 

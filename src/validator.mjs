@@ -582,66 +582,90 @@ const buildActionReportJsonIssueDiag = (issue, filePath) => {
       };
     }
     case "extends_https_protocol": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Change https:// to canonical http:// in reports/report.json documentInfo.extends: ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] (XBRL taxonomy identifiers are URI strings, not HTTPS URLs).`,
-        message: `reports/report.json uses https:// in documentInfo.extends (${JSON.stringify(issue.value ?? "")}); EBA XBRL taxonomy identifiers require exact canonical http:// ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
+        message: `reports/report.json uses https:// in documentInfo.extends (${safeValue}); EBA XBRL taxonomy identifiers require exact canonical http:// ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_legacy_3_5": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Update reports/report.json documentInfo.extends from retired draft 3.5 to EBA 4.0: ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
-        message: `reports/report.json references retired legacy DORA 3.5 taxonomy URI (${JSON.stringify(issue.value ?? "")}); Q1 2027 (2026-12-31) submissions require EBA 4.0 ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
+        message: `reports/report.json references retired legacy DORA 3.5 taxonomy URI (${safeValue}); Q1 2027 (2026-12-31) submissions require EBA 4.0 ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_unapplied_4_2": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Switch reports/report.json documentInfo.extends back to EBA 4.0 (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]); EBA explicitly announced Reporting Framework 4.2 will not be applied for DORA.`,
-        message: `reports/report.json references unapplied EBA 4.2 URI (${JSON.stringify(issue.value ?? "")}); EBA explicitly stated DORA 4.2 will not be applied and 2026-12-31 reporting remains on EBA 4.0.`,
+        message: `reports/report.json references unapplied EBA 4.2 URI (${safeValue}); EBA explicitly stated DORA 4.2 will not be applied and 2026-12-31 reporting remains on EBA 4.0.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_nonexistent_4_3_4_4": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Set reports/report.json documentInfo.extends to EBA 4.0 (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]); EBA 4.3 and 4.4 taxonomy packages contain 0 DORA modules and 2026-12-31 reporting remains on EBA 4.0.`,
-        message: `reports/report.json references non-existent EBA 4.3/4.4 DORA URI (${JSON.stringify(issue.value ?? "")}); EBA 4.3 and 4.4 taxonomy packages contain no DORA module and 2026-12-31 reporting remains on EBA 4.0.`,
+        message: `reports/report.json references non-existent EBA 4.3/4.4 DORA URI (${safeValue}); EBA 4.3 and 4.4 taxonomy packages contain no DORA module and 2026-12-31 reporting remains on EBA 4.0.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_whitespace": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Remove leading/trailing whitespace from documentInfo.extends so it equals ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] exactly.`,
-        message: `reports/report.json documentInfo.extends contains leading or trailing whitespace (${JSON.stringify(issue.value ?? "")}); exact canonical string "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" is required.`,
+        message: `reports/report.json documentInfo.extends contains leading or trailing whitespace (${safeValue}); exact canonical string "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" is required.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     default: {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Set documentInfo.extends in reports/report.json strictly to ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] with no trailing slash or whitespace.`,
-        message: `reports/report.json declares invalid documentInfo.extends URI (${JSON.stringify(issue.value ?? "")}); expected exact "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" per EBA Filing Rules v5.10 p. 60.`,
+        message: `reports/report.json declares invalid documentInfo.extends URI (${safeValue}); expected exact "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" per EBA Filing Rules v5.10 p. 60.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
@@ -653,16 +677,20 @@ const buildActionReportJsonIssueDiag = (issue, filePath) => {
 const emitActionAttachmentIssue = (issue, acc) => {
   switch (issue.kind) {
     case "disallowed_top_level_dir": {
-      const dirName = issue.detail ?? issue.path;
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDirName = sanitizeActionDiagnosticToken(
+        issue.detail ?? issue.path,
+        96
+      );
       const caseHint =
-        dirName.toLowerCase() === "attachments"
-          ? ` Rename "${dirName}/" to exact lowercase "attachments/".`
+        safeDirName.toLowerCase() === "attachments"
+          ? ` Rename "${safeDirName}/" to exact lowercase "attachments/".`
           : "";
       pushDiag(acc, {
-        column: dirName,
+        column: safeDirName,
         filePath: issue.path,
         guidance: `Keep only META-INF/, reports/, and exact lowercase attachments/ directly inside the archive root folder per EBA Filing Rules v5.10 (pp. 59–61).${caseHint} Remove any other top-level folder.`,
-        message: `Disallowed top-level directory "${issue.path}" inside archive root (EBA Filing Rules v5.10 pp. 59–61 permits only META-INF/, reports/, and exact lowercase attachments/).`,
+        message: `Disallowed top-level directory "${safePath}" inside archive root (EBA Filing Rules v5.10 pp. 59–61 permits only META-INF/, reports/, and exact lowercase attachments/).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -671,12 +699,13 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "nested_directory": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
       pushDiag(acc, {
         column: "attachments/",
         filePath: issue.path,
         guidance:
           "Place all attachment files directly inside <root>/attachments/ with zero nested subdirectories per EBA Filing Rules v5.10 (pp. 59–61).",
-        message: `Nested subdirectory or path "${issue.path}" inside attachments/ is forbidden by EBA Filing Rules v5.10 (pp. 59–61).`,
+        message: `Nested subdirectory or path "${safePath}" inside attachments/ is forbidden by EBA Filing Rules v5.10 (pp. 59–61).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -685,12 +714,13 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "dotfile_or_invalid_name": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
       pushDiag(acc, {
         column: "attachments/",
         filePath: issue.path,
         guidance:
           "Use clean POSIX filenames without leading dots, backslashes, or control characters inside attachments/, ending in .pdf, .xlsx, .csv, or .zip.",
-        message: `Invalid or hidden attachment filename "${issue.path}" inside attachments/ violates EBA Filing Rules v5.10 (pp. 59–61).`,
+        message: `Invalid or hidden attachment filename "${safePath}" inside attachments/ violates EBA Filing Rules v5.10 (pp. 59–61).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -699,12 +729,17 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "disallowed_extension": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeExt = sanitizeActionDiagnosticToken(
+        issue.detail ?? "unknown",
+        48
+      );
       pushDiag(acc, {
         column: issue.detail ?? "attachments/",
         filePath: issue.path,
         guidance:
           "Convert or remove disallowed attachment files; EBA Filing Rules v5.10 (pp. 59–61) allows only .pdf, .xlsx, .csv, and unencrypted flat .zip files inside attachments/ (macro-enabled .xlsm, legacy .xls, .docx, .exe, etc. are blocked).",
-        message: `Disallowed attachment file extension "${issue.detail ?? "unknown"}" at "${issue.path}" (EBA Filing Rules v5.10 pp. 59–61 allows only .pdf, .xlsx, .csv, or .zip).`,
+        message: `Disallowed attachment file extension "${safeExt}" at "${safePath}" (EBA Filing Rules v5.10 pp. 59–61 allows only .pdf, .xlsx, .csv, or .zip).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -713,12 +748,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "encrypted_zip": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "password-protected or encrypted ZIP entries are forbidden by EBA Filing Rules v5.10 (pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Repackage the attachment .zip without password protection or encryption (PKWARE ZipCrypto, strong encryption, and WinZip AES are forbidden by EBA Filing Rules v5.10 pp. 59–61).",
-        message: `Encrypted attachment ZIP detected at "${issue.path}": ${issue.detail ?? "password-protected or encrypted ZIP entries are forbidden by EBA Filing Rules v5.10 (pp. 59–61)."}`,
+        message: `Encrypted attachment ZIP detected at "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -727,12 +768,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "nested_zip": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "nested .zip files are forbidden by EBA Filing Rules v5.10 (pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Extract any inner .zip archive so attachments/*.zip contains only flat non-ZIP files (EBA Filing Rules v5.10 pp. 59–61 forbids zip-in-zip nesting).",
-        message: `Nested ZIP (zip-in-zip) detected inside "${issue.path}": ${issue.detail ?? "nested .zip files are forbidden by EBA Filing Rules v5.10 (pp. 59–61)."}`,
+        message: `Nested ZIP (zip-in-zip) detected inside "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -741,12 +788,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     default: {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "failed bounded ZIP integrity inspection (EBA Filing Rules v5.10 pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Rebuild the attachment .zip with a standard compliant ZIP tool within bounded size/entry limits (no polyglot trailing data, path traversal, CRC faults, or ZIP-bomb compression ratios).",
-        message: `Malformed or unsafe attachment ZIP at "${issue.path}": ${issue.detail ?? "failed bounded ZIP integrity inspection (EBA Filing Rules v5.10 pp. 59–61)."}`,
+        message: `Malformed or unsafe attachment ZIP at "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -847,12 +900,16 @@ const validatePackageStructure = (pkg, acc) => {
 
   if (manifest.osArtifacts.length > 0) {
     has103Error = true;
+    const safeArtifacts = manifest.osArtifacts
+      .slice(0, 3)
+      .map((item) => sanitizeActionDiagnosticToken(item, 96))
+      .join(", ");
     pushDiag(acc, {
       column: "OS Artifacts",
       filePath: manifest.osArtifacts[0],
       guidance:
         "Remove stray OS artifacts (.DS_Store, __MACOSX/, Thumbs.db) before packaging the DORA RoI submission.",
-      message: `Found ${manifest.osArtifacts.length} stray OS artifact(s) (${manifest.osArtifacts.slice(0, 3).join(", ")}) that trigger EBA Error 103 rejections.`,
+      message: `Found ${manifest.osArtifacts.length} stray OS artifact(s) (${safeArtifacts}) that trigger EBA Error 103 rejections.`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -893,10 +950,11 @@ const validatePackageStructure = (pkg, acc) => {
     if (!manifest.rootFolderMatchesStem) {
       has103Error = true;
       const expectedStem = extractArchiveBaseStem(manifest.archiveName);
+      const safeExpectedStem = sanitizeActionDiagnosticToken(expectedStem, 160);
       pushDiag(acc, {
         column: "ZIP Root Folder",
         filePath: manifest.archiveName,
-        guidance: `Wrap META-INF/ and reports/ inside exactly one top-level directory named "${expectedStem}/" matching the outer .zip filename minus .zip character-for-character (case-sensitive).`,
+        guidance: `Wrap META-INF/ and reports/ inside exactly one top-level directory named "${safeExpectedStem}/" matching the outer .zip filename minus .zip character-for-character (case-sensitive).`,
         message: buildInnerDirMismatchMessage(
           expectedStem,
           manifest.rootFolders
@@ -912,11 +970,16 @@ const validatePackageStructure = (pkg, acc) => {
 
   for (const dup of duplicateEntries) {
     has103Error = true;
+    const safeDupKey = sanitizeActionDiagnosticToken(dup.key, 96);
+    const safeDupPaths = dup.paths
+      .slice(0, 5)
+      .map((item) => sanitizeActionDiagnosticToken(item, 96))
+      .join(", ");
     pushDiag(acc, {
       column: dup.key,
       filePath: dup.paths[0] ?? manifest.archiveName,
-      guidance: `Keep exactly one canonical copy of ${dup.key} in the package and remove all duplicate or nested backup copies (${dup.paths.join(", ")}).`,
-      message: `Duplicate archive entry detected for "${dup.key}" across ${dup.paths.length} paths (${dup.paths.join(", ")}), which causes shadowed tables/metadata and triggers NCA Error 103 rejections.`,
+      guidance: `Keep exactly one canonical copy of ${safeDupKey} in the package and remove all duplicate or nested backup copies (${safeDupPaths}).`,
+      message: `Duplicate archive entry detected for "${safeDupKey}" across ${dup.paths.length} paths (${safeDupPaths}), which causes shadowed tables/metadata and triggers NCA Error 103 rejections.`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -927,12 +990,13 @@ const validatePackageStructure = (pkg, acc) => {
 
   for (const badPath of nonCanonicalPaths) {
     has103Error = true;
+    const safeBadPath = sanitizeActionDiagnosticToken(badPath, 160);
     pushDiag(acc, {
       column: "ZIP Paths",
       filePath: badPath,
       guidance:
         'Place all metadata and template files strictly under canonical "<root>/META-INF/" and "<root>/reports/" directories without nested backup or duplicate folders.',
-      message: `Non-canonical nested archive path "${badPath}" detected; nested directories cannot shadow or substitute canonical META-INF/ or reports/ entries (EBA Error 103).`,
+      message: `Non-canonical nested archive path "${safeBadPath}" detected; nested directories cannot shadow or substitute canonical META-INF/ or reports/ entries (EBA Error 103).`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -948,13 +1012,15 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
   let has809Error = false;
 
   for (const issue of pkg.encodingIssues) {
+    const safeIssuePath = sanitizeActionDiagnosticToken(issue.filePath, 160);
+
     if (issue.hasUtf8Bom) {
       has809Error = true;
       pushDiag(acc, {
         column: "UTF-8 BOM",
         filePath: issue.filePath,
-        guidance: `Re-save "${issue.filePath}" as UTF-8 without BOM (remove leading 0xEF 0xBB 0xBF bytes).`,
-        message: `UTF-8 Byte Order Mark (BOM) detected in "${issue.filePath}". EBA xBRL-CSV requires UTF-8 without BOM.`,
+        guidance: `Re-save "${safeIssuePath}" as UTF-8 without BOM (remove leading 0xEF 0xBB 0xBF bytes).`,
+        message: `UTF-8 Byte Order Mark (BOM) detected in "${safeIssuePath}". EBA xBRL-CSV requires UTF-8 without BOM.`,
         rowNumber: 1,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -967,10 +1033,10 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
       pushDiag(acc, {
         column: "UTF-8 Encoding",
         filePath: issue.filePath,
-        guidance: `Convert "${issue.filePath}" strictly to valid UTF-8 encoding (without BOM) and remove any invalid byte sequences (e.g. Latin-1 / Windows-1252) or corrupted replacement (U+FFFD) characters (EBA Technical Check Error 306).`,
+        guidance: `Convert "${safeIssuePath}" strictly to valid UTF-8 encoding (without BOM) and remove any invalid byte sequences (e.g. Latin-1 / Windows-1252) or corrupted replacement (U+FFFD) characters (EBA Technical Check Error 306).`,
         message: issue.invalidUtf8
-          ? `Invalid UTF-8 byte sequence detected in "${issue.filePath}" (EBA Error 306: XBRL instance documents must use UTF-8 encoding).`
-          : `Unicode replacement character (U+FFFD) detected in "${issue.filePath}", indicating a corrupted non-UTF-8 encoding (EBA Error 306).`,
+          ? `Invalid UTF-8 byte sequence detected in "${safeIssuePath}" (EBA Error 306: XBRL instance documents must use UTF-8 encoding).`
+          : `Unicode replacement character (U+FFFD) detected in "${safeIssuePath}", indicating a corrupted non-UTF-8 encoding (EBA Error 306).`,
         rowNumber: 1,
         ruleCode: "Error 306",
         severity: "blocking",
@@ -983,8 +1049,8 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
       pushDiag(acc, {
         column: "CSV Delimiter",
         filePath: issue.filePath,
-        guidance: `Export "${issue.filePath}" using standard comma (",") delimiters instead of regional Excel semicolons (";").`,
-        message: `Semicolon (";") delimiter detected in "${issue.filePath}". EBA xBRL-CSV requires RFC 4180 comma (",") delimiters.`,
+        guidance: `Export "${safeIssuePath}" using standard comma (",") delimiters instead of regional Excel semicolons (";").`,
+        message: `Semicolon (";") delimiter detected in "${safeIssuePath}". EBA xBRL-CSV requires RFC 4180 comma (",") delimiters.`,
         rowNumber: 1,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -995,6 +1061,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
 
   for (const err of pkg.manifest.csvStructuralErrors ?? []) {
     has809Error = true;
+    const safeErrPath = sanitizeActionDiagnosticToken(err.filePath, 160);
 
     if (err.kind === "unclosed_quote") {
       pushDiag(acc, {
@@ -1002,7 +1069,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         filePath: err.filePath,
         guidance:
           'Close all RFC-4180 double-quoted fields properly (escape embedded quotes as "") so subsequent CSV rows are not swallowed.',
-        message: `Unclosed double quote reached end-of-file in "${err.filePath}" (EBA Error 809), which can silently merge or swallow subsequent rows.`,
+        message: `Unclosed double quote reached end-of-file in "${safeErrPath}" (EBA Error 809), which can silently merge or swallow subsequent rows.`,
         rowNumber: err.rowNumber,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -1014,7 +1081,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         filePath: err.filePath,
         guidance:
           "Ensure every non-empty CSV data row has the exact same number of comma-separated columns as the header row (quote fields containing commas and use dot decimals rather than unquoted decimal commas).",
-        message: `Ragged CSV row ${err.rowNumber ?? "?"} in "${err.filePath}": found ${err.actualColumns ?? "?"} column(s) instead of the ${err.expectedColumns ?? "?"} declared in the header row (EBA Error 809).`,
+        message: `Ragged CSV row ${err.rowNumber ?? "?"} in "${safeErrPath}": found ${err.actualColumns ?? "?"} column(s) instead of the ${err.expectedColumns ?? "?"} declared in the header row (EBA Error 809).`,
         rowNumber: err.rowNumber,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -1064,13 +1131,15 @@ const validateTableHeaders = (pkg, acc) => {
         continue;
       }
 
+      const safeHeaderDisplay = truncateActionDiagnosticField(rawHeader, 96);
+
       if (rawHeader !== rawHeader.trim() || !allowedSet.has(rawHeader)) {
-        invalidHeaders.push(JSON.stringify(rawHeader));
+        invalidHeaders.push(JSON.stringify(safeHeaderDisplay));
         continue;
       }
 
       if (seen.has(rawHeader)) {
-        invalidHeaders.push(`${JSON.stringify(rawHeader)} (duplicate)`);
+        invalidHeaders.push(`${JSON.stringify(safeHeaderDisplay)} (duplicate)`);
         continue;
       }
 
@@ -1141,13 +1210,14 @@ const validateLinkTableQamiFacts = (pkg, acc) => {
 
       hasQamiError = true;
       const isBlank = rawVal.trim().length === 0;
+      const safeRawVal = truncateActionDiagnosticField(rawVal, 96);
       pushDiag(acc, {
         column: spec.column,
         filePath: table.filePath,
         guidance: `Set ${spec.template}.${spec.column} (eba_met:qAMI, FactVariable ${spec.factVariableId}) to exact lowercase xBRL-CSV boolean "true" on every populated data row (never blank, uppercase "TRUE", or non-boolean text${spec.template === "B_03.03" ? "; B_03.03 intentionally uses c0031" : ""}).`,
         message: isBlank
           ? `Blank eba_met:qAMI boolean fact in ${spec.template}.${spec.column} (row ${row.rowNumber}): Arelle, CSSF, and EU NCAs read 0 XBRL facts without canonical lowercase "true".`
-          : `Non-canonical eba_met:qAMI boolean fact ${JSON.stringify(rawVal)} in ${spec.template}.${spec.column} (row ${row.rowNumber}): EBA 4.0 xBRL-CSV requires exact lowercase "true" or Arelle/CSSF/NCAs read 0 XBRL facts.`,
+          : `Non-canonical eba_met:qAMI boolean fact ${JSON.stringify(safeRawVal)} in ${spec.template}.${spec.column} (row ${row.rowNumber}): EBA 4.0 xBRL-CSV requires exact lowercase "true" or Arelle/CSSF/NCAs read 0 XBRL facts.`,
         rowNumber: row.rowNumber,
         ruleCode: "EBA-QAMI-FACT",
         severity: "blocking",
@@ -1179,10 +1249,11 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
   for (const issue of pkg.filenameIssues) {
     has720Error = true;
     reportedFilenamePaths.add(issue.filePath);
+    const safeIssuePath = sanitizeActionDiagnosticToken(issue.filePath, 160);
     pushDiag(acc, {
       column: "Filename",
       filePath: issue.filePath,
-      guidance: `Rename "${issue.filePath}" to exact lowercase EBA xBRL-CSV filename "${issue.expectedName}".`,
+      guidance: `Rename "${safeIssuePath}" to exact lowercase EBA xBRL-CSV filename "${issue.expectedName}".`,
       message: issue.reason,
       ruleCode: "Error 720",
       severity: "blocking",
@@ -1204,6 +1275,8 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
 
     has720Error = true;
     const fileName = strayPath.split("/").at(-1) ?? strayPath;
+    const safeFileName = sanitizeActionDiagnosticToken(fileName, 96);
+    const safeStrayPath = sanitizeActionDiagnosticToken(strayPath, 160);
     const containerLabel =
       pkg.manifest.sourceKind === "zip"
         ? "ZIP archive"
@@ -1213,7 +1286,7 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
       filePath: strayPath,
       guidance:
         "Remove all non-taxonomy stray files (such as executables, Thumbs.db, Office lock files, backups, or notes) from the xBRL-CSV package.",
-      message: `Unexpected non-taxonomy file "${fileName}" found inside ${containerLabel} at "${strayPath}" (EBA Error 720).`,
+      message: `Unexpected non-taxonomy file "${safeFileName}" found inside ${containerLabel} at "${safeStrayPath}" (EBA Error 720).`,
       ruleCode: "Error 720",
       severity: "blocking",
       template: strayPath,
@@ -1274,7 +1347,7 @@ const validateFilingIndicatorsColumns = (filingIndicators, filePath, acc) => {
 
     const { rawHeaders } = filingIndicators;
     const formattedHeaders = rawHeaders
-      .map((cell) => JSON.stringify(cell))
+      .map((cell) => JSON.stringify(truncateActionDiagnosticField(cell, 96)))
       .join(", ");
 
     let message = `Invalid FilingIndicators.csv header row: found [${formattedHeaders}] instead of the exact case-sensitive, whitespace-free header "templateID,reported" (EBA Error 702).`;
@@ -1357,6 +1430,7 @@ const validateFilingIndicators = (pkg, acc) => {
 
   for (const row of pkg.filingIndicators.rows) {
     const rawId = row.templateId.trim();
+    const safeRawId = sanitizeActionDiagnosticToken(rawId, 96);
     const upperCode = rawId.toUpperCase();
     const firstRow = seenRowByUpperCode.get(upperCode);
 
@@ -1365,8 +1439,8 @@ const validateFilingIndicators = (pkg, acc) => {
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Remove duplicate templateID row "${rawId}" on line ${row.rowNumber} in reports/FilingIndicators.csv so each template appears exactly once.`,
-        message: `Duplicate templateID "${rawId}" on row ${row.rowNumber} in FilingIndicators.csv (first declared on row ${firstRow}).`,
+        guidance: `Remove duplicate templateID row "${safeRawId}" on line ${row.rowNumber} in reports/FilingIndicators.csv so each template appears exactly once.`,
+        message: `Duplicate templateID "${safeRawId}" on row ${row.rowNumber} in FilingIndicators.csv (first declared on row ${firstRow}).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 703",
         severity: "blocking",
@@ -1384,7 +1458,7 @@ const validateFilingIndicators = (pkg, acc) => {
         filePath,
         guidance:
           "Use exact uppercase ITS (EU) 2024/2956 template codes from B_01.01 through B_99.01.",
-        message: `Unrecognized templateID "${rawId}" in FilingIndicators.csv.`,
+        message: `Unrecognized templateID "${safeRawId}" in FilingIndicators.csv.`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -1397,11 +1471,14 @@ const validateFilingIndicators = (pkg, acc) => {
 
     if (row.templateId !== rawId) {
       has808Error = true;
+      const safeTemplateIdJson = JSON.stringify(
+        truncateActionDiagnosticField(row.templateId, 96)
+      );
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Remove leading or trailing whitespace from templateID ${JSON.stringify(row.templateId)} and use exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
-        message: `Whitespace-padded templateID ${JSON.stringify(row.templateId)} in FilingIndicators.csv; expected exact "${upperCode}" without spaces (EBA Error 808).`,
+        guidance: `Remove leading or trailing whitespace from templateID ${safeTemplateIdJson} and use exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
+        message: `Whitespace-padded templateID ${safeTemplateIdJson} in FilingIndicators.csv; expected exact "${upperCode}" without spaces (EBA Error 808).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -1412,8 +1489,8 @@ const validateFilingIndicators = (pkg, acc) => {
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Change templateID "${rawId}" to exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
-        message: `Template code "${rawId}" in FilingIndicators.csv must use exact uppercase "${upperCode}".`,
+        guidance: `Change templateID "${safeRawId}" to exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
+        message: `Template code "${safeRawId}" in FilingIndicators.csv must use exact uppercase "${upperCode}".`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -1604,7 +1681,10 @@ const validateParameters = (pkg, acc) => {
 
         if (b0101Leis.size > 0 && !b0101Leis.has(leiPart.toUpperCase())) {
           has714Error = true;
-          const reportedList = [...b0101Leis].join(", ");
+          const reportedList = [...b0101Leis]
+            .slice(0, 5)
+            .map((value) => sanitizeActionDiagnosticToken(value, 96))
+            .join(", ");
           pushDiag(acc, {
             column: "entityID",
             filePath,
@@ -1901,6 +1981,8 @@ const validateCountryEnumCell = ({
     return null;
   }
 
+  const safeRaw = sanitizeActionDiagnosticToken(raw, 96);
+
   if (!raw.startsWith("eba_GA:")) {
     const stripped = raw.replace(/^eba_ga:/iu, "").toUpperCase();
     const suggestion = ISO_COUNTRY_CODES.has(stripped)
@@ -1910,7 +1992,7 @@ const validateCountryEnumCell = ({
       column,
       filePath,
       guidance: `Prefix ISO 3166-1 alpha-2 country codes in ${template}.${column} with exact "eba_GA:" (e.g. "${suggestion}").`,
-      message: `Unprefixed or improperly cased country enum "${raw}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_GA:<ISO2>" prefix.`,
+      message: `Unprefixed or improperly cased country enum "${safeRaw}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_GA:<ISO2>" prefix.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -1929,7 +2011,7 @@ const validateCountryEnumCell = ({
       guidance: allowNotApplicableCode
         ? `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE) or "eba_GA:qx2007" (Not applicable).`
         : `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE).`,
-      message: `Invalid ISO 3166-1 alpha-2 country code "${raw}" in ${template}.${column}.`,
+      message: `Invalid ISO 3166-1 alpha-2 country code "${safeRaw}" in ${template}.${column}.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -2909,11 +2991,14 @@ const validatePrimaryKeys = (pkg, acc) => {
         seenKeys.set(compositeKey, row.rowNumber);
       } else {
         primaryKeyErrors += 1;
+        const safeKeyDisplay = uniqueKeyParts
+          .map((part) => sanitizeActionDiagnosticToken(part, 96))
+          .join(" / ");
         pushDiag(acc, {
           column: uniqueColumns.join(" + "),
           filePath: table.filePath,
           guidance: `Ensure every primary key (${uniqueColumns.join(", ")}) in ${code} is unique or deduplicate repeated rows.`,
-          message: `Duplicate primary key "${uniqueKeyParts.join(" / ")}" on row ${row.rowNumber} in ${code} (first seen on row ${firstRow}).`,
+          message: `Duplicate primary key "${safeKeyDisplay}" on row ${row.rowNumber} in ${code} (first seen on row ${firstRow}).`,
           rowNumber: row.rowNumber,
           ruleCode: "R805",
           severity: "blocking",
@@ -3355,6 +3440,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       );
       const contractRef =
         readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`;
+      const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 96);
+      const safeStorageFlag = sanitizeActionDiagnosticToken(storageFlag, 48);
 
       if (storageLocation.length === 0) {
         hasConditionalError = true;
@@ -3363,7 +3450,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0202.filePath,
           guidance:
             'Populate B_02.02.c0150 (location of storage of data at rest) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
-          message: `Missing required location of storage of data at rest (c0150) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
+          message: `Missing required location of storage of data at rest (c0150) for contract "${safeContractRef}" where data storage (c0140="${safeStorageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.02-C0150",
           severity: "blocking",
@@ -3378,7 +3465,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0202.filePath,
           guidance:
             'Populate B_02.02.c0160 (location of management / processing of data) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
-          message: `Missing required data management/processing location (c0160) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
+          message: `Missing required data management/processing location (c0160) for contract "${safeContractRef}" where data storage (c0140="${safeStorageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.02-C0160",
           severity: "blocking",
@@ -3395,6 +3482,11 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     for (const row of b0102.rows) {
       const rawCurrency = readCell(row.values, ["c0100"]);
       const totalAssets = readCell(row.values, ["c0110"]);
+      const safeEntityRef = sanitizeActionDiagnosticToken(
+        readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`,
+        96
+      );
+      const safeTotalAssets = sanitizeActionDiagnosticToken(totalAssets, 96);
 
       if (totalAssets.length > 0 && rawCurrency.length === 0) {
         hasConditionalError = true;
@@ -3403,7 +3495,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0102.filePath,
           guidance:
             "Populate B_01.02.c0100 with a valid EBA ISO 4217 currency code (e.g. eba_CU:EUR) whenever Total Assets (c0110) is reported (EBA 4.0 rule v8803_m).",
-          message: `Rule v8803_m: Missing mandatory currency (c0100) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" where Total Assets (c0110="${totalAssets}") is reported in B_01.02.`,
+          message: `Rule v8803_m: Missing mandatory currency (c0100) for entity "${safeEntityRef}" where Total Assets (c0110="${safeTotalAssets}") is reported in B_01.02.`,
           rowNumber: row.rowNumber,
           ruleCode: "v8803_m",
           severity: "blocking",
@@ -3428,8 +3520,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
             "Populate a plain non-negative numeric Total Assets value in B_01.02.c0110 (e.g. 1387000000000 or 0) for every non-exempt financial entity in scope (EBA v8804_m / CSSF 2027 mandatory check).",
           message:
             totalAssets.length === 0
-              ? `Blank mandatory Total Assets (c0110) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" in B_01.02 (EBA v8804_m).`
-              : `Invalid non-numeric or negative Total Assets value "${totalAssets}" in B_01.02.c0110 (EBA v8804_m).`,
+              ? `Blank mandatory Total Assets (c0110) for entity "${safeEntityRef}" in B_01.02 (EBA v8804_m).`
+              : `Invalid non-numeric or negative Total Assets value "${safeTotalAssets}" in B_01.02.c0110 (EBA v8804_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_01.02-ASSETS",
           severity: "blocking",
@@ -3585,6 +3677,12 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       }
 
       const primaryRef = readCell(row.values, ["c0030"]);
+      const safeContractRef = sanitizeActionDiagnosticToken(
+        contractRef || `row ${row.rowNumber}`,
+        96
+      );
+      const safeContractType = sanitizeActionDiagnosticToken(contractType, 48);
+      const safePrimaryRef = sanitizeActionDiagnosticToken(primaryRef, 96);
 
       if (primaryRef.length === 0) {
         hasConditionalError = true;
@@ -3593,7 +3691,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0201.filePath,
           guidance:
             "Populate B_02.01.c0030 with the overarching contractual arrangement reference number (c0010 where c0020 = eba_CO:x2) for every subsequent or associated arrangement (eba_CO:x3) (EBA v8805_m).",
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" (${contractType}) is missing its mandatory overarching contract reference (c0030) (EBA v8805_m).`,
+          message: `Subsequent/associated contract "${safeContractRef}" (${safeContractType}) is missing its mandatory overarching contract reference (c0030) (EBA v8805_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -3612,7 +3710,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0201.filePath,
           guidance:
             "Reference the distinct overarching contractual arrangement (eba_CO:x2) in B_02.01.c0030 rather than referencing the contract itself.",
-          message: `Subsequent/associated contract "${contractRef}" references itself in overarching contract reference c0030.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references itself in overarching contract reference c0030.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -3628,8 +3726,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
         pushDiag(acc, {
           column: "c0030",
           filePath: b0201.filePath,
-          guidance: `Register overarching contract "${primaryRef}" in B_02.01.c0010 (with c0020 = eba_CO:x2) or correct c0030 on row ${row.rowNumber}.`,
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" references overarching contract "${primaryRef}" in c0030, which does not exist in B_02.01.`,
+          guidance: `Register overarching contract "${safePrimaryRef}" in B_02.01.c0010 (with c0020 = eba_CO:x2) or correct c0030 on row ${row.rowNumber}.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references overarching contract "${safePrimaryRef}" in c0030, which does not exist in B_02.01.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -3640,11 +3738,15 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
       if (!isOverarchingContractType(referencedType)) {
         hasConditionalError = true;
+        const safeReferencedType = sanitizeActionDiagnosticToken(
+          referencedType || "(blank)",
+          48
+        );
         pushDiag(acc, {
           column: "c0030",
           filePath: b0201.filePath,
-          guidance: `Update B_02.01.c0030 on row ${row.rowNumber} to reference an overarching contractual arrangement (c0020 = eba_CO:x2), or update "${primaryRef}" c0020 to eba_CO:x2.`,
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" references "${primaryRef}" in c0030, which has contract type "${referencedType || "(blank)"}" instead of an overarching contractual arrangement (eba_CO:x2).`,
+          guidance: `Update B_02.01.c0030 on row ${row.rowNumber} to reference an overarching contractual arrangement (c0020 = eba_CO:x2), or update "${safePrimaryRef}" c0020 to eba_CO:x2.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references "${safePrimaryRef}" in c0030, which has contract type "${safeReferencedType}" instead of an overarching contractual arrangement (eba_CO:x2).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -3732,9 +3834,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
           hasConditionalError = true;
           const entityName = entityNames.get(key);
-          const entityLabel = entityName
-            ? `"${info.displayId}" (${entityName})`
-            : `"${info.displayId}"`;
+          const safeDisplayId = sanitizeActionDiagnosticToken(
+            info.displayId,
+            96
+          );
+          const safeEntityName = entityName
+            ? sanitizeActionDiagnosticToken(entityName, 96)
+            : "";
+          const entityLabel = safeEntityName
+            ? `"${safeDisplayId}" (${safeEntityName})`
+            : `"${safeDisplayId}"`;
           const preview = info.rows.slice(0, 3).join(", ");
           const rowSummary =
             info.rows.length === 1
@@ -3746,7 +3855,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           pushDiag(acc, {
             column: "c0040",
             filePath: b0601?.filePath ?? "reports/b_06.01.csv",
-            guidance: `Define at least one function row in B_06.01 with c0040="${info.displayId}" (and a unique Function ID in c0010) so every financial entity appearing in B_02.02 is covered in this multi-entity Register of Information.`,
+            guidance: `Define at least one function row in B_06.01 with c0040="${safeDisplayId}" (and a unique Function ID in c0010) so every financial entity appearing in B_02.02 is covered in this multi-entity Register of Information.`,
             message: `Multi-entity function coverage gap: financial entity ${entityLabel} appears in B_02.02 (${rowSummary}) but has no function defined in B_06.01 (CSSF 2027 strict check).`,
             rowNumber: null,
             ruleCode: "B_06.01-FUNCTIONS",
@@ -3771,9 +3880,11 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       const chainKey = serializeCompositeKey(
         serviceType ? [contractRef, serviceType] : [contractRef]
       );
-      const chainLabel = serviceType
-        ? `${contractRef} (${serviceType})`
-        : contractRef;
+      const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 64);
+      const safeServiceType = sanitizeActionDiagnosticToken(serviceType, 32);
+      const chainLabel = safeServiceType
+        ? `${safeContractRef} (${safeServiceType})`
+        : safeContractRef;
       const rawRank = readCell(row.values, ["c0050"]);
       const isPositiveInt = /^\d+$/u.test(rawRank) && Number(rawRank) >= 1;
       const existing = byChain.get(chainKey) ?? {
@@ -3789,16 +3900,21 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     }
 
     for (const { entries, label } of byChain.values()) {
+      const safeLabel = sanitizeActionDiagnosticToken(label, 96);
       const sorted = [...entries].sort((a, b) => a.rank - b.rank);
 
       for (const invalidItem of sorted.filter((item) => item.rank < 1)) {
         hasConditionalError = true;
+        const safeRank = sanitizeActionDiagnosticToken(
+          invalidItem.rawRank || "(blank)",
+          48
+        );
         pushDiag(acc, {
           column: "c0050",
           filePath: b0502.filePath,
           guidance:
             "Renumber ICT service supply chain ranks per contract sequentially starting strictly at 1 (1 = direct provider, 2 = first-tier subcontractor, etc.) with zero gaps.",
-          message: `Contract "${label}" has invalid supply chain rank "${invalidItem.rawRank || "(blank)"}" on row ${invalidItem.rowNumber} (expected positive integer starting at 1).`,
+          message: `Contract "${safeLabel}" has invalid supply chain rank "${safeRank}" on row ${invalidItem.rowNumber} (expected positive integer starting at 1).`,
           rowNumber: invalidItem.rowNumber,
           ruleCode: "B_05.02-RANK",
           severity: "blocking",
@@ -3828,12 +3944,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
       if (firstRank.rank !== 1) {
         hasConditionalError = true;
+        const safeFirstRank = sanitizeActionDiagnosticToken(
+          firstRank.rawRank,
+          48
+        );
         pushDiag(acc, {
           column: "c0050",
           filePath: b0502.filePath,
           guidance:
             "Assign Rank 1 to the direct ICT third-party service provider for every contract in B_05.02, followed by contiguous subcontractor ranks (2, 3, ...) with zero gaps.",
-          message: `Contract "${label}" is missing Rank 1 (direct ICT provider); lowest reported rank is "${firstRank.rawRank}" on row ${firstRank.rowNumber}.`,
+          message: `Contract "${safeLabel}" is missing Rank 1 (direct ICT provider); lowest reported rank is "${safeFirstRank}" on row ${firstRank.rowNumber}.`,
           rowNumber: firstRank.rowNumber,
           ruleCode: "B_05.02-RANK",
           severity: "blocking",
@@ -3847,12 +3967,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
         if (item.rank !== expected) {
           hasConditionalError = true;
+          const safeRank = sanitizeActionDiagnosticToken(
+            item.rawRank || "(blank)",
+            48
+          );
           pushDiag(acc, {
             column: "c0050",
             filePath: b0502.filePath,
             guidance:
               "Renumber ICT service supply chain ranks per contract sequentially starting strictly at 1 (1 = direct provider, 2 = first-tier subcontractor, etc.) with zero gaps.",
-            message: `Contract "${label}" has non-consecutive supply chain rank "${item.rawRank || "(blank)"}" on row ${item.rowNumber} (expected ${expected}).`,
+            message: `Contract "${safeLabel}" has non-consecutive supply chain rank "${safeRank}" on row ${item.rowNumber} (expected ${expected}).`,
             rowNumber: item.rowNumber,
             ruleCode: "B_05.02-RANK",
             severity: "blocking",
@@ -3873,19 +3997,24 @@ const MAX_CYCLE_PATH_NODES = 8;
 const MAX_CYCLES_PER_CHAIN = 25;
 
 const formatBoundedCyclePath = (pathNodes, cycleStart, target) => {
+  const safeTarget = sanitizeActionDiagnosticToken(target, 64);
   const cycleLength = pathNodes.length - cycleStart;
 
   if (cycleLength <= MAX_CYCLE_PATH_NODES) {
-    return [...pathNodes.slice(cycleStart), target].join(" -> ");
+    return [
+      ...pathNodes
+        .slice(cycleStart)
+        .map((node) => sanitizeActionDiagnosticToken(node, 64)),
+      safeTarget,
+    ].join(" -> ");
   }
 
-  const preview = pathNodes.slice(
-    cycleStart,
-    cycleStart + MAX_CYCLE_PATH_NODES
-  );
+  const preview = pathNodes
+    .slice(cycleStart, cycleStart + MAX_CYCLE_PATH_NODES)
+    .map((node) => sanitizeActionDiagnosticToken(node, 64));
   const hiddenCount = cycleLength - MAX_CYCLE_PATH_NODES;
 
-  return `${preview.join(" -> ")} -> ... (+${hiddenCount} more) -> ${target}`;
+  return `${preview.join(" -> ")} -> ... (+${hiddenCount} more) -> ${safeTarget}`;
 };
 
 const buildB0502ChainAdjacency = (rows, chainHasRank1) => {
@@ -4023,13 +4152,15 @@ const detectB0502ChainCycles = (
             cycleStart,
             edge.target
           );
+          const safeChainLabel = sanitizeActionDiagnosticToken(chainLabel, 96);
+          const safeCyclePath = sanitizeActionDiagnosticToken(cyclePath, 240);
 
           pushDiag(acc, {
             column: "c0060",
             filePath,
             guidance:
               "Remove the circular subcontracting dependency in B_05.02 so each (contract, ICT service) supply chain forms a strict directed acyclic graph (DAG) rooted at Rank 1.",
-            message: `Directed subcontracting cycle detected in B_05.02 chain "${chainLabel}": ${cyclePath} (row ${edge.rowNumber}).`,
+            message: `Directed subcontracting cycle detected in B_05.02 chain "${safeChainLabel}": ${safeCyclePath} (row ${edge.rowNumber}).`,
             rowNumber: edge.rowNumber,
             ruleCode: "B_05.02-CYCLE",
             severity: "blocking",
@@ -4080,9 +4211,19 @@ const checkB0502DuplicateEdge = ({
     return 0;
   }
 
-  const edgeDesc = displayRecipient
-    ? `${displayProvider} -> ${displayRecipient}`
-    : displayProvider;
+  const safeProvider = sanitizeActionDiagnosticToken(displayProvider, 64);
+  const safeRecipient = displayRecipient
+    ? sanitizeActionDiagnosticToken(displayRecipient, 64)
+    : "";
+  const safeEdgeDesc = safeRecipient
+    ? `${safeProvider} -> ${safeRecipient}`
+    : safeProvider;
+  const safeChainLabel = sanitizeActionDiagnosticToken(chainLabel, 96);
+  const safeRawRank = sanitizeActionDiagnosticToken(rawRank || "(blank)", 48);
+  const safeFirstRank = sanitizeActionDiagnosticToken(
+    firstEdge.rawRank || "(blank)",
+    48
+  );
 
   if (firstEdge.canonicalRank !== canonicalRank) {
     if (rawPrimaryKey !== null) {
@@ -4094,7 +4235,7 @@ const checkB0502DuplicateEdge = ({
       filePath,
       guidance:
         "Consolidate duplicate B_05.02 subcontracting rows so each (contract, ICT service, provider, recipient) relationship is reported once at a single unambiguous supply-chain rank.",
-      message: `Duplicate subcontracting edge "${edgeDesc}" in B_05.02 chain "${chainLabel}" has conflicting ranks: "${rawRank || "(blank)"}" on row ${rowNumber} conflicts with "${firstEdge.rawRank || "(blank)"}" on row ${firstEdge.rowNumber}.`,
+      message: `Duplicate subcontracting edge "${safeEdgeDesc}" in B_05.02 chain "${safeChainLabel}" has conflicting ranks: "${safeRawRank}" on row ${rowNumber} conflicts with "${safeFirstRank}" on row ${firstEdge.rowNumber}.`,
       rowNumber,
       ruleCode: "B_05.02-DUP-EDGE",
       severity: "blocking",
@@ -4117,7 +4258,7 @@ const checkB0502DuplicateEdge = ({
     filePath,
     guidance:
       "Remove duplicate B_05.02 subcontracting rows whose provider/recipient identifiers or rank formatting (such as leading zeros or extra spaces) normalize to the same edge.",
-    message: `Duplicate subcontracting edge "${edgeDesc}" in B_05.02 chain "${chainLabel}" on row ${rowNumber} duplicates row ${firstEdge.rowNumber} after identifier/rank normalization ("${rawRank || "(blank)"}" vs "${firstEdge.rawRank || "(blank)"}").`,
+    message: `Duplicate subcontracting edge "${safeEdgeDesc}" in B_05.02 chain "${safeChainLabel}" on row ${rowNumber} duplicates row ${firstEdge.rowNumber} after identifier/rank normalization ("${safeRawRank}" vs "${safeFirstRank}").`,
     rowNumber,
     ruleCode: "B_05.02-DUP-EDGE",
     severity: "blocking",
@@ -4155,9 +4296,11 @@ const validateB0502SupplyChainGraph = (pkg, acc) => {
     const chainKey = serializeCompositeKey(
       serviceType ? [contractRef, serviceType] : [contractRef]
     );
-    const chainLabel = serviceType
-      ? `${contractRef} (${serviceType})`
-      : contractRef;
+    const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 64);
+    const safeServiceType = sanitizeActionDiagnosticToken(serviceType, 32);
+    const chainLabel = safeServiceType
+      ? `${safeContractRef} (${safeServiceType})`
+      : safeContractRef;
 
     const chain = byChain.get(chainKey) ?? {
       hasRank1: false,
@@ -5035,13 +5178,17 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
     }
 
     if (drift.statusIssue) {
+      const safeRegistrationStatus = sanitizeActionDiagnosticToken(
+        record.registrationStatus ?? "UNKNOWN",
+        64
+      );
       pushDiag(acc, {
         column: leiColumn,
         filePath: item.filePath,
         guidance:
           "Renew the lapsed LEI or replace an inactive/retired LEI with the active surviving legal entity LEI.",
         message: record.found
-          ? `GLEIF LEI "${item.lei}" has non-ISSUED registration status "${record.registrationStatus ?? "UNKNOWN"}" (EBA ${ruleCode}).`
+          ? `GLEIF LEI "${item.lei}" has non-ISSUED registration status "${safeRegistrationStatus}" (EBA ${ruleCode}).`
           : `GLEIF LEI "${item.lei}" was not found in the official GLEIF registry (EBA ${ruleCode}).`,
         rowNumber: item.rowNumber,
         ruleCode,
@@ -5190,11 +5337,19 @@ const validateCrossTableLeiConsistency = (extractedLeis, acc) => {
 
         if (item.country.toUpperCase() !== normalizedBaseCountry) {
           const ruleCode = item.ruleCode ?? "VR_71";
+          const safeItemCountry = sanitizeActionDiagnosticToken(
+            item.country,
+            48
+          );
+          const safeBaseCountry = sanitizeActionDiagnosticToken(
+            baselineCountry.country,
+            48
+          );
           pushDiag(acc, {
             column: item.template === "B_05.01" ? "c0080" : "c0030",
             filePath: item.filePath,
             guidance: `Align the country code for LEI "${lei}" across B_01.01, B_01.02, and B_05.01 to match the official GLEIF jurisdiction (api.gleif.org).`,
-            message: `Cross-table LEI inconsistency for "${lei}": country "${item.country}" in ${item.template} (row ${item.rowNumber}) conflicts with "${baselineCountry.country}" in ${baselineCountry.template} (row ${baselineCountry.rowNumber}) (EBA ${ruleCode}).`,
+            message: `Cross-table LEI inconsistency for "${lei}": country "${safeItemCountry}" in ${item.template} (row ${item.rowNumber}) conflicts with "${safeBaseCountry}" in ${baselineCountry.template} (row ${baselineCountry.rowNumber}) (EBA ${ruleCode}).`,
             rowNumber: item.rowNumber,
             ruleCode,
             severity: "blocking",
@@ -5343,11 +5498,12 @@ const validateBaf705LeiDrift = (pkg, acc) => {
     }
 
     driftCount += 1;
+    const safeRawValue = sanitizeActionDiagnosticToken(rawValue, 96);
     pushDiag(acc, {
       column,
       filePath,
-      guidance: `Reconcile entity LEI "${rawValue}" in ${template}.${column} against B_01.01/B_01.02.c0010 (or register the in-scope entity in B_01.02) to clear BaFin MVP Type 705 / R807 rejection.`,
-      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: entity LEI "${rawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered entity LEI in B_01.01/B_01.02.`,
+      guidance: `Reconcile entity LEI "${safeRawValue}" in ${template}.${column} against B_01.01/B_01.02.c0010 (or register the in-scope entity in B_01.02) to clear BaFin MVP Type 705 / R807 rejection.`,
+      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: entity LEI "${safeRawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered entity LEI in B_01.01/B_01.02.`,
       rowNumber,
       ruleCode: "BAF-705-LEI-DRIFT",
       severity: "blocking",
@@ -5378,11 +5534,12 @@ const validateBaf705LeiDrift = (pkg, acc) => {
     }
 
     driftCount += 1;
+    const safeRawValue = sanitizeActionDiagnosticToken(rawValue, 96);
     pushDiag(acc, {
       column,
       filePath,
-      guidance: `Reconcile ICT provider LEI "${rawValue}" in ${template}.${column} against B_05.01.c0010 (or register the provider master row in B_05.01) to clear BaFin MVP Type 705 / R807 rejection.`,
-      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: ICT provider LEI "${rawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered provider LEI in B_05.01.`,
+      guidance: `Reconcile ICT provider LEI "${safeRawValue}" in ${template}.${column} against B_05.01.c0010 (or register the provider master row in B_05.01) to clear BaFin MVP Type 705 / R807 rejection.`,
+      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: ICT provider LEI "${safeRawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered provider LEI in B_05.01.`,
       rowNumber,
       ruleCode: "BAF-705-LEI-DRIFT",
       severity: "blocking",

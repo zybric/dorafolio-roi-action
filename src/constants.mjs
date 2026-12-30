@@ -1,5 +1,5 @@
 export const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-export const ACTION_VERSION = "1.2.3";
+export const ACTION_VERSION = "1.2.4";
 
 export const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 export const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";

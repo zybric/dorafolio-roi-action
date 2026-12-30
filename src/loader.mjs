@@ -27,6 +27,7 @@ import {
 } from "./utils.mjs";
 import {
   createAttachmentZipBudget,
+  hasInnerZipMagicSignature,
   inspectAttachmentZipBytes,
   readZipEntries,
 } from "./zip.mjs";
@@ -613,7 +614,7 @@ const ingestAttachmentOrTopDir = ({
       rawPath.includes("\\") ||
       fileName.startsWith(".") ||
       fileName.trim().length === 0 ||
-      /[\p{Cc}\p{Cf}]/u.test(fileName)
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(fileName)
     ) {
       state.attachmentIssues.push({
         kind: "dotfile_or_invalid_name",
@@ -647,14 +648,32 @@ const ingestAttachmentOrTopDir = ({
       return true;
     }
 
-    if (ext === ".zip" && bytes) {
+    if (ext === ".zip") {
       state.attachmentIssues.push(
         ...inspectAttachmentZipBytes(
-          bytes,
+          bytes ?? new Uint8Array(0),
           normalizedPath,
-          state.attachmentZipBudget
+          state.attachmentZipBudget,
+          0,
+          false
         )
       );
+    } else if (ext === ".xlsx") {
+      state.attachmentIssues.push(
+        ...inspectAttachmentZipBytes(
+          bytes ?? new Uint8Array(0),
+          normalizedPath,
+          state.attachmentZipBudget,
+          0,
+          true
+        )
+      );
+    } else if (bytes && hasInnerZipMagicSignature(bytes)) {
+      state.attachmentIssues.push({
+        detail: `Attachment "${sanitizeLoaderDisplay(fileName, 80)}" has a ${ext} extension but begins with a ZIP archive signature (PK\\x03\\x04 / PK\\x05\\x06 / PK\\x07\\x08); disguised ZIP archives are forbidden.`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      });
     }
 
     return true;
@@ -750,7 +769,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "reportPackage.json",
         filePath: normalizedPath,
-        reason: `Manifest file "${fileName}" must use exact casing "reportPackage.json" inside META-INF/.`,
+        reason: `Manifest file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "reportPackage.json" inside META-INF/.`,
       });
     }
 
@@ -784,7 +803,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "report.json",
         filePath: normalizedPath,
-        reason: `Report descriptor "${fileName}" must use exact lowercase filename "report.json" inside reports/.`,
+        reason: `Report descriptor "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase filename "report.json" inside reports/.`,
       });
     }
 
@@ -829,7 +848,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "FootNotes.csv",
         filePath: normalizedPath,
-        reason: `Footnotes file "${fileName}" must use exact casing "FootNotes.csv" inside reports/.`,
+        reason: `Footnotes file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "FootNotes.csv" inside reports/.`,
       });
     }
 
@@ -876,7 +895,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "parameters.csv",
         filePath: normalizedPath,
-        reason: `Parameters file "${fileName}" must use exact lowercase filename "parameters.csv".`,
+        reason: `Parameters file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase filename "parameters.csv".`,
       });
     }
 
@@ -937,7 +956,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "FilingIndicators.csv",
         filePath: normalizedPath,
-        reason: `Filing indicators file "${fileName}" must use exact casing "FilingIndicators.csv".`,
+        reason: `Filing indicators file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "FilingIndicators.csv".`,
       });
     }
 
@@ -988,7 +1007,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
           actualName: fileName,
           expectedName,
           filePath: normalizedPath,
-          reason: `Template CSV "${fileName}" must use exact lowercase EBA filename "${expectedName}".`,
+          reason: `Template CSV "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase EBA filename "${expectedName}".`,
         });
       }
 
@@ -999,7 +1018,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
           actualName: fileName,
           expectedName: `reports/${expectedName}`,
           filePath: normalizedPath,
-          reason: `Template CSV "${normalizedPath}" must be placed inside the "reports/" directory.`,
+          reason: `Template CSV "${sanitizeLoaderDisplay(normalizedPath, 160)}" must be placed inside the "reports/" directory.`,
         });
       }
 
@@ -1029,7 +1048,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "b_01.01.csv..b_99.01.csv",
         filePath: normalizedPath,
-        reason: `Unexpected or invalid CSV filename "${fileName}" inside reports/. Expected b_01.01.csv through b_99.01.csv, parameters.csv, or FilingIndicators.csv.`,
+        reason: `Unexpected or invalid CSV filename "${sanitizeLoaderDisplay(fileName, 96)}" inside reports/. Expected b_01.01.csv through b_99.01.csv, parameters.csv, or FilingIndicators.csv.`,
       });
 
       return;

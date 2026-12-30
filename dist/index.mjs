@@ -10,7 +10,7 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.2.3";
+const ACTION_VERSION = "1.2.4";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -751,12 +751,171 @@ const truncateWellFormed = (value, maxLength) => {
   return `${safe.slice(0, cut)}...`;
 };
 
-const stripAnsiAndCsiSequences = (value) =>
-  toWellFormedSafe(value)
-    .replaceAll(/\u001B\[[0-?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/\u009B[0-?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)?/gu, "")
-    .replaceAll(/\u001B[@-Z\\\-_]/gu, "");
+const isC1SequenceIntroducer = (ch) =>
+  ch === 0x90 ||
+  ch === 0x98 ||
+  ch === 0x9b ||
+  ch === 0x9d ||
+  ch === 0x9e ||
+  ch === 0x9f;
+
+const skipControlString = (text, start, allowBel) => {
+  for (let pos = start; pos < text.length; pos += 1) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch > 0xff_ff) {
+      pos += 1;
+      continue;
+    }
+
+    if ((allowBel && ch === 0x07) || ch === 0x9c) {
+      return pos + 1;
+    }
+
+    if (ch === 0x1b) {
+      return pos + 1 < text.length && text.codePointAt(pos + 1) === 0x5c
+        ? pos + 2
+        : pos;
+    }
+
+    if (isC1SequenceIntroducer(ch) || ch === 0x0d || ch === 0x0a) {
+      return pos;
+    }
+  }
+
+  return text.length;
+};
+
+const skipCsiSequence = (text, start) => {
+  let pos = start;
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x30 || ch > 0x3f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x20 || ch > 0x2f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  if (pos < text.length) {
+    const finalCh = text.codePointAt(pos) ?? 0;
+
+    if (finalCh >= 0x40 && finalCh <= 0x7e) {
+      return pos + 1;
+    }
+  }
+
+  return start;
+};
+
+const skipNfEscSequence = (text, start) => {
+  let pos = start;
+
+  while (pos < text.length) {
+    const ch = text.codePointAt(pos) ?? 0;
+
+    if (ch < 0x20 || ch > 0x2f) {
+      break;
+    }
+
+    pos += 1;
+  }
+
+  if (pos < text.length) {
+    const finalCh = text.codePointAt(pos) ?? 0;
+
+    if (finalCh >= 0x40 && finalCh <= 0x7e) {
+      return pos + 1;
+    }
+  }
+
+  return null;
+};
+
+const skipEscSequence = (text, escIndex) => {
+  if (escIndex + 1 >= text.length) {
+    return escIndex + 1;
+  }
+
+  const next = text.codePointAt(escIndex + 1) ?? 0;
+
+  if (next === 0x5d) {
+    return skipControlString(text, escIndex + 2, true);
+  }
+
+  if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+    return skipControlString(text, escIndex + 2, false);
+  }
+
+  if (next === 0x5b) {
+    return skipCsiSequence(text, escIndex + 2);
+  }
+
+  if (next >= 0x20 && next <= 0x2f) {
+    return skipNfEscSequence(text, escIndex + 2) ?? escIndex + 1;
+  }
+
+  if ((next >= 0x40 && next <= 0x5a) || next === 0x5c) {
+    return escIndex + 2;
+  }
+
+  return escIndex + 1;
+};
+
+const stripAnsiAndCsiSequences = (value) => {
+  const safe = toWellFormedSafe(value);
+  let result = "";
+  let chunkStart = 0;
+  let index = 0;
+
+  while (index < safe.length) {
+    const ch = safe.codePointAt(index) ?? 0;
+
+    if (ch > 0xff_ff) {
+      index += 2;
+      continue;
+    }
+
+    let skipEnd = null;
+
+    if (ch === 0x1b) {
+      skipEnd = skipEscSequence(safe, index);
+    } else if (ch === 0x9d) {
+      skipEnd = skipControlString(safe, index + 1, true);
+    } else if (ch === 0x90 || ch === 0x98 || ch === 0x9e || ch === 0x9f) {
+      skipEnd = skipControlString(safe, index + 1, false);
+    } else if (ch === 0x9b) {
+      skipEnd = skipCsiSequence(safe, index + 1);
+    }
+
+    if (skipEnd === null) {
+      index += 1;
+      continue;
+    }
+
+    result += safe.slice(chunkStart, index);
+    index = skipEnd;
+    chunkStart = skipEnd;
+  }
+
+  if (chunkStart === 0) {
+    return safe;
+  }
+
+  return result + safe.slice(chunkStart);
+};
 
 const stripDiagnosticControlChars = (value) =>
   stripAnsiAndCsiSequences(value)
@@ -1090,8 +1249,12 @@ const resolveSafeWorkspacePath = (
 const ZIP_EOCD_SIGNATURE = 0x06_05_4b_50;
 const ZIP_CD_SIGNATURE = 0x02_01_4b_50;
 const ZIP_LFH_SIGNATURE = 0x04_03_4b_50;
+const ZIP_DATA_DESCRIPTOR_SIGNATURE = 0x08_07_4b_50;
 const ZIP64_LOCATOR_SIGNATURE = 0x07_06_4b_50;
+const ZIP64_EOCD_SIGNATURE = 0x06_06_4b_50;
 const ZIP64_EXTRA_ID = 0x0001;
+const UINT16_MAX = 0xff_ff;
+const UINT32_MAX = 0xff_ff_ff_ff;
 const ZIP_MAX_COMMENT_LENGTH = 65_535;
 const ZIP_ENCRYPTED_FLAG = 0x0001;
 const ZIP_DATA_DESCRIPTOR_FLAG = 0x0008;
@@ -1121,8 +1284,268 @@ const getForbiddenZipUnixFileType = (externalFileAttributes) => {
   return FORBIDDEN_ZIP_UNIX_FILE_TYPES.get(fileType) ?? null;
 };
 
-const ZIP_NAME_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
-const ZIP_NAME_LATIN1_DECODER = new TextDecoder("latin1");
+const ZIP_NAME_UTF8_STRICT_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const ZIP_NAME_UTF8_LENIENT_DECODER = new TextDecoder("utf-8", {
+  fatal: false,
+  ignoreBOM: true,
+});
+
+const decodeZipNameLatin1 = (bytes) =>
+  Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+    "latin1"
+  );
+
+const decodeZipEntryName = (bytes, isUtf8) => {
+  if (!isUtf8) {
+    return { invalidUtf8: false, rawName: decodeZipNameLatin1(bytes) };
+  }
+
+  try {
+    return {
+      invalidUtf8: false,
+      rawName: ZIP_NAME_UTF8_STRICT_DECODER.decode(bytes),
+    };
+  } catch {
+    return {
+      invalidUtf8: true,
+      rawName: ZIP_NAME_UTF8_LENIENT_DECODER.decode(bytes),
+    };
+  }
+};
+
+const readU64Safe = (buffer, offset) => {
+  const low = buffer.readUInt32LE(offset);
+  const high = buffer.readUInt32LE(offset + 4);
+
+  if (high > 0x00_1f_ff_ff) {
+    throw createArchiveLimitError(
+      "Archive ZIP64 offset or size exceeds safe integer bounds."
+    );
+  }
+
+  return high * 4_294_967_296 + low;
+};
+
+const hasZip64NonSentinelMismatch = (std, z64) =>
+  (std.diskNumber !== UINT16_MAX && std.diskNumber !== z64.diskNumber) ||
+  (std.cdStartDisk !== UINT16_MAX && std.cdStartDisk !== z64.cdStartDisk) ||
+  (std.diskEntries !== UINT16_MAX && std.diskEntries !== z64.diskEntries) ||
+  (std.totalEntries !== UINT16_MAX && std.totalEntries !== z64.totalEntries) ||
+  (std.cdSize !== UINT32_MAX && std.cdSize !== z64.cdSize) ||
+  (std.cdOffset !== UINT32_MAX && std.cdOffset !== z64.cdOffset);
+
+const resolveOuterZip64Eocd = (buffer, eocdOffset, std) => {
+  const zip64LocatorOffset = eocdOffset - 20;
+  const locatorStartDisk = buffer.readUInt32LE(zip64LocatorOffset + 4);
+  const zip64EocdOffset = readU64Safe(buffer, zip64LocatorOffset + 8);
+  const locatorTotalDisks = buffer.readUInt32LE(zip64LocatorOffset + 16);
+
+  if (locatorStartDisk !== 0 || locatorTotalDisks > 1) {
+    throw new Error(
+      `Error 103: Multi-disk ZIP64 archive is not supported (start disk ${locatorStartDisk}, total disks ${locatorTotalDisks}).`
+    );
+  }
+
+  if (
+    zip64EocdOffset + 56 > buffer.byteLength ||
+    buffer.readUInt32LE(zip64EocdOffset) !== ZIP64_EOCD_SIGNATURE
+  ) {
+    throw new Error(
+      `Error 103: Invalid ZIP64 archive: ZIP64 EOCD Locator at byte ${zip64LocatorOffset} points to an invalid ZIP64 EOCD record offset (${zip64EocdOffset}).`
+    );
+  }
+
+  const zip64EocdRecordSize = readU64Safe(buffer, zip64EocdOffset + 4);
+  const zip64EocdEnd = zip64EocdOffset + 12 + zip64EocdRecordSize;
+
+  if (zip64EocdRecordSize < 44 || zip64EocdEnd !== zip64LocatorOffset) {
+    throw new Error(
+      `Error 103: Invalid ZIP64 archive: ZIP64 End of Central Directory record ends at byte ${zip64EocdEnd} instead of ZIP64 EOCD Locator offset ${zip64LocatorOffset}.`
+    );
+  }
+
+  const z64 = {
+    cdOffset: readU64Safe(buffer, zip64EocdOffset + 48),
+    cdSize: readU64Safe(buffer, zip64EocdOffset + 40),
+    cdStartDisk: buffer.readUInt32LE(zip64EocdOffset + 20),
+    diskEntries: readU64Safe(buffer, zip64EocdOffset + 24),
+    diskNumber: buffer.readUInt32LE(zip64EocdOffset + 16),
+    totalEntries: readU64Safe(buffer, zip64EocdOffset + 32),
+  };
+
+  if (z64.diskNumber !== 0 || z64.cdStartDisk !== 0) {
+    throw new Error(
+      `Error 103: Multi-disk ZIP64 archive is not supported (disk ${z64.diskNumber}, CD start disk ${z64.cdStartDisk}).`
+    );
+  }
+
+  if (hasZip64NonSentinelMismatch(std, z64)) {
+    throw new Error(
+      "Error 103: Invalid ZIP64 archive: ZIP64 End of Central Directory disagrees with non-sentinel standard EOCD fields (dual-CD ZIP64 polyglot archive)."
+    );
+  }
+
+  return {
+    cdOffset: z64.cdOffset,
+    cdSize: z64.cdSize,
+    diskEntries: z64.diskEntries,
+    expectedCdEnd: zip64EocdOffset,
+    totalEntries: z64.totalEntries,
+  };
+};
+
+const applyZip64ExtraFields = (buffer, extraStart, extraLen, sizes) => {
+  let cursor = extraStart;
+  const extraEnd = extraStart + extraLen;
+
+  while (cursor + 4 <= extraEnd) {
+    const headerId = buffer.readUInt16LE(cursor);
+    const dataSize = buffer.readUInt16LE(cursor + 2);
+    const fieldStart = cursor + 4;
+    const fieldEnd = fieldStart + dataSize;
+
+    if (fieldEnd > extraEnd) {
+      return false;
+    }
+
+    if (headerId === ZIP64_EXTRA_ID) {
+      let fieldCursor = fieldStart;
+
+      if (
+        sizes.uncompressedSize === UINT32_MAX &&
+        fieldCursor + 8 <= fieldEnd
+      ) {
+        sizes.uncompressedSize = readU64Safe(buffer, fieldCursor);
+        fieldCursor += 8;
+      }
+
+      if (sizes.compressedSize === UINT32_MAX && fieldCursor + 8 <= fieldEnd) {
+        sizes.compressedSize = readU64Safe(buffer, fieldCursor);
+        fieldCursor += 8;
+      }
+
+      if (
+        sizes.localHeaderOffset === UINT32_MAX &&
+        fieldCursor + 8 <= fieldEnd
+      ) {
+        sizes.localHeaderOffset = readU64Safe(buffer, fieldCursor);
+      }
+
+      return true;
+    }
+
+    cursor = fieldEnd;
+  }
+
+  return false;
+};
+
+const matchesU64 = (buffer, offset, expected) => {
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    return false;
+  }
+
+  const expectedHigh = Math.floor(expected / 4_294_967_296);
+  const expectedLow = expected - expectedHigh * 4_294_967_296;
+
+  return (
+    buffer.readUInt32LE(offset) === expectedLow &&
+    buffer.readUInt32LE(offset + 4) === expectedHigh
+  );
+};
+
+const isMatchingDataDescriptor = (buffer, offset, length, span, allowZip64) => {
+  if (offset + length > buffer.byteLength) {
+    return false;
+  }
+
+  if (length === 12) {
+    return (
+      buffer.readUInt32LE(offset) === span.cdCrc32 &&
+      buffer.readUInt32LE(offset + 4) === span.cdCompressedSize &&
+      buffer.readUInt32LE(offset + 8) === span.cdUncompressedSize
+    );
+  }
+
+  if (length === 16) {
+    return (
+      buffer.readUInt32LE(offset) === ZIP_DATA_DESCRIPTOR_SIGNATURE &&
+      buffer.readUInt32LE(offset + 4) === span.cdCrc32 &&
+      buffer.readUInt32LE(offset + 8) === span.cdCompressedSize &&
+      buffer.readUInt32LE(offset + 12) === span.cdUncompressedSize
+    );
+  }
+
+  if (allowZip64 && length === 20) {
+    return (
+      buffer.readUInt32LE(offset) === span.cdCrc32 &&
+      matchesU64(buffer, offset + 4, span.cdCompressedSize) &&
+      matchesU64(buffer, offset + 12, span.cdUncompressedSize)
+    );
+  }
+
+  if (allowZip64 && length === 24) {
+    return (
+      buffer.readUInt32LE(offset) === ZIP_DATA_DESCRIPTOR_SIGNATURE &&
+      buffer.readUInt32LE(offset + 4) === span.cdCrc32 &&
+      matchesU64(buffer, offset + 8, span.cdCompressedSize) &&
+      matchesU64(buffer, offset + 16, span.cdUncompressedSize)
+    );
+  }
+
+  return false;
+};
+
+const validateZipEntryLayout = (buffer, spans, cdOffset, allowZip64) => {
+  if (spans.length === 0) {
+    if (cdOffset !== 0) {
+      return `Leading ${cdOffset} byte(s) before Central Directory (SFX prefix / prepended payload) are forbidden.`;
+    }
+
+    return null;
+  }
+
+  const sorted = [...spans].toSorted(
+    (a, b) => a.start - b.start || a.dataEnd - b.dataEnd
+  );
+
+  if (sorted[0].start !== 0) {
+    return `Leading ${sorted[0].start} byte(s) before first Local File Header (SFX prefix / prepended payload) are forbidden.`;
+  }
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const current = sorted[i];
+    const nextStart = i + 1 < sorted.length ? sorted[i + 1].start : cdOffset;
+
+    if (nextStart < current.dataEnd) {
+      return `Overlapping Local File Header or payload bytes detected at byte ${nextStart} (previous entry ends at byte ${current.dataEnd}).`;
+    }
+
+    const gapLen = nextStart - current.dataEnd;
+
+    if (gapLen === 0) {
+      continue;
+    }
+
+    if (
+      !current.hasDataDescriptor ||
+      !isMatchingDataDescriptor(
+        buffer,
+        current.dataEnd,
+        gapLen,
+        current,
+        allowZip64
+      )
+    ) {
+      return `Unaccounted ${gapLen} inter-entry gap byte(s) detected between byte ${current.dataEnd} and byte ${nextStart}.`;
+    }
+  }
+
+  return null;
+};
 
 const ZIP_CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -1177,7 +1600,10 @@ const findEocdOffset = (buffer) => {
 };
 
 const hasUnsafeZipPath = (entryName) => {
-  if (entryName.includes("\0") || /[\p{Cc}\p{Cf}]/u.test(entryName)) {
+  if (
+    entryName.includes("\0") ||
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(entryName)
+  ) {
     return true;
   }
 
@@ -1263,31 +1689,53 @@ const readZipEntries = (
     );
   }
 
-  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
-  const cdStartDisk = buffer.readUInt16LE(eocdOffset + 6);
-  const diskEntries = buffer.readUInt16LE(eocdOffset + 8);
-  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
-  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
-
-  if (diskNumber !== 0 || cdStartDisk !== 0) {
-    throw new Error("Multi-disk ZIP archives are not supported.");
-  }
+  const stdEocd = {
+    cdOffset: buffer.readUInt32LE(eocdOffset + 16),
+    cdSize: buffer.readUInt32LE(eocdOffset + 12),
+    cdStartDisk: buffer.readUInt16LE(eocdOffset + 6),
+    diskEntries: buffer.readUInt16LE(eocdOffset + 8),
+    diskNumber: buffer.readUInt16LE(eocdOffset + 4),
+    totalEntries: buffer.readUInt16LE(eocdOffset + 10),
+  };
 
   const hasZip64Locator =
     eocdOffset >= 20 &&
     buffer.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIGNATURE;
 
-  if (
-    hasZip64Locator ||
-    diskEntries === 0xffff ||
-    totalEntries === 0xffff ||
-    cdSize === 0xffff_ffff ||
-    cdOffset === 0xffff_ffff
-  ) {
-    throw new Error(
-      "Error 103: ZIP64 archives are not supported for DORA RoI packages."
-    );
+  let diskEntries;
+  let totalEntries;
+  let cdSize;
+  let cdOffset;
+  let expectedCdEnd;
+
+  if (hasZip64Locator) {
+    const resolved = resolveOuterZip64Eocd(buffer, eocdOffset, stdEocd);
+    diskEntries = resolved.diskEntries;
+    totalEntries = resolved.totalEntries;
+    cdSize = resolved.cdSize;
+    cdOffset = resolved.cdOffset;
+    expectedCdEnd = resolved.expectedCdEnd;
+  } else {
+    if (stdEocd.diskNumber !== 0 || stdEocd.cdStartDisk !== 0) {
+      throw new Error("Multi-disk ZIP archives are not supported.");
+    }
+
+    if (
+      stdEocd.diskEntries === UINT16_MAX ||
+      stdEocd.totalEntries === UINT16_MAX ||
+      stdEocd.cdSize === UINT32_MAX ||
+      stdEocd.cdOffset === UINT32_MAX
+    ) {
+      throw new Error(
+        "Error 103: Invalid ZIP64 archive: EOCD contains ZIP64 sentinel values without a valid ZIP64 EOCD Locator."
+      );
+    }
+
+    diskEntries = stdEocd.diskEntries;
+    totalEntries = stdEocd.totalEntries;
+    cdSize = stdEocd.cdSize;
+    cdOffset = stdEocd.cdOffset;
+    expectedCdEnd = eocdOffset;
   }
 
   if (diskEntries !== totalEntries) {
@@ -1304,13 +1752,14 @@ const readZipEntries = (
 
   const cdEnd = cdOffset + cdSize;
 
-  if (cdOffset > buffer.byteLength || cdEnd !== eocdOffset) {
+  if (cdOffset > buffer.byteLength || cdEnd !== expectedCdEnd) {
     throw new Error(
-      `Error 103: Invalid ZIP archive: Central Directory end (${cdEnd}) does not match EOCD offset (${eocdOffset}), indicating hidden or shifted bytes.`
+      `Error 103: Invalid ZIP archive: Central Directory end (${cdEnd}) does not match EOCD offset (${expectedCdEnd}), indicating hidden or shifted bytes.`
     );
   }
 
   const entries = [];
+  const entrySpans = [];
   let cursor = cdOffset;
   let totalUncompressed = 0;
 
@@ -1330,13 +1779,15 @@ const readZipEntries = (
     const flags = buffer.readUInt16LE(cursor + 8);
     const compressionMethod = buffer.readUInt16LE(cursor + 10);
     const cdCrc32 = buffer.readUInt32LE(cursor + 16);
-    const compressedSize = buffer.readUInt32LE(cursor + 20);
-    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const cdSizes = {
+      compressedSize: buffer.readUInt32LE(cursor + 20),
+      localHeaderOffset: buffer.readUInt32LE(cursor + 42),
+      uncompressedSize: buffer.readUInt32LE(cursor + 24),
+    };
     const fileNameLength = buffer.readUInt16LE(cursor + 28);
     const extraLength = buffer.readUInt16LE(cursor + 30);
     const commentLength = buffer.readUInt16LE(cursor + 32);
     const externalFileAttributes = buffer.readUInt32LE(cursor + 38);
-    const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
 
     const nameStart = cursor + 46;
     const nameEnd = nameStart + fileNameLength;
@@ -1347,24 +1798,45 @@ const readZipEntries = (
       );
     }
 
-    if (
-      compressedSize === 0xffff_ffff ||
-      uncompressedSize === 0xffff_ffff ||
-      localHeaderOffset === 0xffff_ffff ||
-      hasZip64ExtraField(buffer, nameEnd, extraLength)
-    ) {
-      throw new Error(
-        "Error 103: ZIP64 archives are not supported for DORA RoI packages."
+    const hasCdSentinel =
+      cdSizes.compressedSize === UINT32_MAX ||
+      cdSizes.uncompressedSize === UINT32_MAX ||
+      cdSizes.localHeaderOffset === UINT32_MAX;
+
+    if (hasCdSentinel) {
+      const resolvedZ64 = applyZip64ExtraFields(
+        buffer,
+        nameEnd,
+        extraLength,
+        cdSizes
       );
+
+      if (
+        !resolvedZ64 ||
+        cdSizes.compressedSize === UINT32_MAX ||
+        cdSizes.uncompressedSize === UINT32_MAX ||
+        cdSizes.localHeaderOffset === UINT32_MAX
+      ) {
+        throw new Error(
+          "Error 103: Invalid ZIP64 archive: missing or truncated ZIP64 extra field for sentinel Central Directory values."
+        );
+      }
     }
 
+    const { compressedSize, localHeaderOffset, uncompressedSize } = cdSizes;
     const nameBytes = buffer.subarray(nameStart, nameEnd);
-    const rawName =
-      (flags & ZIP_UTF8_FLAG) !== 0
-        ? ZIP_NAME_UTF8_DECODER.decode(nameBytes)
-        : ZIP_NAME_LATIN1_DECODER.decode(nameBytes);
+    const isUtf8Name = (flags & ZIP_UTF8_FLAG) !== 0;
+    const decodedName = decodeZipEntryName(nameBytes, isUtf8Name);
+    const { rawName } = decodedName;
+    const safeName = sanitizeZipInnerName(rawName, 120);
 
     cursor = nameEnd + extraLength + commentLength;
+
+    if (decodedName.invalidUtf8) {
+      throw new Error(
+        `Error 103: Invalid ZIP archive: entry "${safeName}" declares UTF-8 filename flag (bit 11) but contains invalid UTF-8 bytes.`
+      );
+    }
 
     const forbiddenUnixFileType = getForbiddenZipUnixFileType(
       externalFileAttributes
@@ -1372,13 +1844,13 @@ const readZipEntries = (
 
     if (forbiddenUnixFileType !== null) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: archive entry "${sanitizeZipInnerName(rawName, 120)}" is a forbidden Unix ${forbiddenUnixFileType}.`
+        `Error 103: Invalid ZIP archive: archive entry "${safeName}" is a forbidden Unix ${forbiddenUnixFileType}.`
       );
     }
 
     if (hasUnsafeZipPath(rawName)) {
       throw new Error(
-        `Security error: ZIP entry "${sanitizeZipInnerName(rawName, 120)}" attempts path traversal outside the archive root or contains forbidden control characters.`
+        `Security error: ZIP entry "${safeName}" attempts path traversal outside the archive root or contains forbidden control characters.`
       );
     }
 
@@ -1390,7 +1862,7 @@ const readZipEntries = (
         (compressionMethod === 0 && compressedSize > maxSingleFileBytes))
     ) {
       throw createArchiveLimitError(
-        `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+        `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
       );
     }
 
@@ -1409,13 +1881,13 @@ const readZipEntries = (
 
     if (localHeaderOffset + 30 > buffer.byteLength) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: local header offset out of bounds for "${rawName}".`
+        `Error 103: Invalid ZIP archive: local header offset out of bounds for "${safeName}".`
       );
     }
 
     if (buffer.readUInt32LE(localHeaderOffset) !== ZIP_LFH_SIGNATURE) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: invalid Local File Header signature for "${rawName}".`
+        `Error 103: Invalid ZIP archive: invalid Local File Header signature for "${safeName}".`
       );
     }
 
@@ -1427,14 +1899,16 @@ const readZipEntries = (
     if (cdEncrypted || lfhEncrypted) {
       throw new Error(
         cdEncrypted === lfhEncrypted
-          ? `Error 103: Invalid ZIP archive: entry "${rawName}" is encrypted (general-purpose bit 0/6 or WinZip AES method 99); encrypted archives are forbidden.`
-          : `Error 103: Invalid ZIP archive: header encryption mismatch between Local File Header and Central Directory for "${rawName}".`
+          ? `Error 103: Invalid ZIP archive: entry "${safeName}" is encrypted (general-purpose bit 0/6 or WinZip AES method 99); encrypted archives are forbidden.`
+          : `Error 103: Invalid ZIP archive: header encryption mismatch between Local File Header and Central Directory for "${safeName}".`
       );
     }
 
     const lfhCrc32 = buffer.readUInt32LE(localHeaderOffset + 14);
-    const lfhCompressedSize = buffer.readUInt32LE(localHeaderOffset + 18);
-    const lfhUncompressedSize = buffer.readUInt32LE(localHeaderOffset + 22);
+    const lfhSizes = {
+      compressedSize: buffer.readUInt32LE(localHeaderOffset + 18),
+      uncompressedSize: buffer.readUInt32LE(localHeaderOffset + 22),
+    };
     const lfhNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
     const lfhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
     const lfhNameStart = localHeaderOffset + 30;
@@ -1444,23 +1918,38 @@ const readZipEntries = (
 
     if (dataStart > buffer.byteLength || dataEnd > buffer.byteLength) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: compressed payload out of bounds for "${rawName}".`
+        `Error 103: Invalid ZIP archive: compressed payload out of bounds for "${safeName}".`
       );
     }
 
     if (
-      lfhCompressedSize === 0xffff_ffff ||
-      lfhUncompressedSize === 0xffff_ffff ||
-      hasZip64ExtraField(buffer, lfhExtraStart, lfhExtraLen)
+      lfhSizes.compressedSize === UINT32_MAX ||
+      lfhSizes.uncompressedSize === UINT32_MAX
     ) {
-      throw new Error(
-        "Error 103: ZIP64 archives are not supported for DORA RoI packages."
+      const resolvedLfhZ64 = applyZip64ExtraFields(
+        buffer,
+        lfhExtraStart,
+        lfhExtraLen,
+        lfhSizes
       );
+
+      if (
+        !resolvedLfhZ64 ||
+        lfhSizes.compressedSize === UINT32_MAX ||
+        lfhSizes.uncompressedSize === UINT32_MAX
+      ) {
+        throw new Error(
+          `Error 103: Invalid ZIP64 archive: missing or truncated Local File Header ZIP64 extra field for "${safeName}".`
+        );
+      }
     }
+
+    const lfhCompressedSize = lfhSizes.compressedSize;
+    const lfhUncompressedSize = lfhSizes.uncompressedSize;
 
     if (lfhMethod !== compressionMethod) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header compression method mismatch for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header compression method mismatch for "${safeName}".`
       );
     }
 
@@ -1471,7 +1960,15 @@ const readZipEntries = (
 
     if (Buffer.compare(lfhNameBytes, nameBytes) !== 0) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header filename does not match Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header filename does not match Central Directory for "${safeName}".`
+      );
+    }
+
+    const lfhIsUtf8 = (lfhFlags & ZIP_UTF8_FLAG) !== 0;
+
+    if (lfhIsUtf8 !== isUtf8Name) {
+      throw new Error(
+        `Error 103: Invalid ZIP archive: Local File Header UTF-8 flag (bit 11) disagrees with Central Directory for "${safeName}".`
       );
     }
 
@@ -1480,9 +1977,18 @@ const readZipEntries = (
 
     if (lfhHasDataDescriptor !== cdHasDataDescriptor) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header data-descriptor flag (bit 3) disagrees with Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header data-descriptor flag (bit 3) disagrees with Central Directory for "${safeName}".`
       );
     }
+
+    entrySpans.push({
+      cdCompressedSize: compressedSize,
+      cdCrc32,
+      cdUncompressedSize: uncompressedSize,
+      dataEnd,
+      hasDataDescriptor: cdHasDataDescriptor,
+      start: localHeaderOffset,
+    });
 
     if (lfhHasDataDescriptor) {
       const allZero =
@@ -1494,7 +2000,7 @@ const readZipEntries = (
 
       if (!allZero && !allMatchCd) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: Local File Header with data-descriptor bit 3 carries non-zero metadata disagreeing with Central Directory for "${rawName}".`
+          `Error 103: Invalid ZIP archive: Local File Header with data-descriptor bit 3 carries non-zero metadata disagreeing with Central Directory for "${safeName}".`
         );
       }
     } else if (
@@ -1503,7 +2009,7 @@ const readZipEntries = (
       lfhCrc32 !== cdCrc32
     ) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: Local File Header metadata mismatch against Central Directory for "${rawName}".`
+        `Error 103: Invalid ZIP archive: Local File Header metadata mismatch against Central Directory for "${safeName}".`
       );
     }
 
@@ -1518,7 +2024,7 @@ const readZipEntries = (
         (compressionMethod !== 0 && compressionMethod !== 8)
       ) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: directory entry "${rawName}" carries non-zero payload or invalid metadata.`
+          `Error 103: Invalid ZIP archive: directory entry "${safeName}" carries non-zero payload or invalid metadata.`
         );
       }
 
@@ -1537,7 +2043,7 @@ const readZipEntries = (
     if (compressionMethod === 0) {
       if (compressedSize !== uncompressedSize) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: stored entry "${rawName}" compressed size (${compressedSize}) does not match declared uncompressed size (${uncompressedSize}).`
+          `Error 103: Invalid ZIP archive: stored entry "${safeName}" compressed size (${compressedSize}) does not match declared uncompressed size (${uncompressedSize}).`
         );
       }
 
@@ -1563,7 +2069,7 @@ const readZipEntries = (
           }
 
           throw createArchiveLimitError(
-            `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+            `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
           );
         }
 
@@ -1572,7 +2078,7 @@ const readZipEntries = (
 
       if (inflatedResult.engine.bytesWritten !== compressedSlice.byteLength) {
         throw new Error(
-          `Error 103: Invalid ZIP archive: trailing bytes after deflate stream in "${rawName}" (consumed ${inflatedResult.engine.bytesWritten} of ${compressedSlice.byteLength} bytes).`
+          `Error 103: Invalid ZIP archive: trailing bytes after deflate stream in "${safeName}" (consumed ${inflatedResult.engine.bytesWritten} of ${compressedSlice.byteLength} bytes).`
         );
       }
 
@@ -1583,13 +2089,13 @@ const readZipEntries = (
       );
     } else {
       throw new Error(
-        `Unsupported ZIP compression method ${compressionMethod} for "${rawName}". Only stored (0) and deflate (8) are supported.`
+        `Unsupported ZIP compression method ${compressionMethod} for "${safeName}". Only stored (0) and deflate (8) are supported.`
       );
     }
 
     if (data.byteLength > maxSingleFileBytes) {
       throw createArchiveLimitError(
-        `Archive entry "${rawName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
+        `Archive entry "${safeName}" exceeds maximum single-file limit of ${Math.round(maxSingleFileBytes / (1024 * 1024))} MB.`
       );
     }
 
@@ -1601,7 +2107,7 @@ const readZipEntries = (
 
     if (data.byteLength !== uncompressedSize) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: actual decompressed size (${data.byteLength}) does not match declared uncompressed size (${uncompressedSize}) for "${rawName}".`
+        `Error 103: Invalid ZIP archive: actual decompressed size (${data.byteLength}) does not match declared uncompressed size (${uncompressedSize}) for "${safeName}".`
       );
     }
 
@@ -1609,7 +2115,7 @@ const readZipEntries = (
 
     if (actualCrc32 !== cdCrc32) {
       throw new Error(
-        `Error 103: Invalid ZIP archive: CRC32 mismatch for "${rawName}" (expected 0x${cdCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}).`
+        `Error 103: Invalid ZIP archive: CRC32 mismatch for "${safeName}" (expected 0x${cdCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}).`
       );
     }
 
@@ -1622,6 +2128,17 @@ const readZipEntries = (
     throw new Error(
       `Error 103: Invalid ZIP archive: Central Directory parsed byte range (${cursor - cdOffset} bytes) disagrees with declared Central Directory size (${cdSize} bytes).`
     );
+  }
+
+  const layoutError = validateZipEntryLayout(
+    buffer,
+    entrySpans,
+    cdOffset,
+    true
+  );
+
+  if (layoutError !== null) {
+    throw new Error(`Error 103: Invalid ZIP archive: ${layoutError}`);
   }
 
   return entries;
@@ -1859,11 +2376,21 @@ const parseAttachmentCdRecord = (
   }
 
   const nameBytes = buffer.subarray(nameStart, nameEnd);
-  const rawName =
-    (cdFlags & ZIP_UTF8_FLAG) !== 0
-      ? ZIP_NAME_UTF8_DECODER.decode(nameBytes)
-      : ZIP_NAME_LATIN1_DECODER.decode(nameBytes);
+  const isUtf8Name = (cdFlags & ZIP_UTF8_FLAG) !== 0;
+  const decodedName = decodeZipEntryName(nameBytes, isUtf8Name);
+  const { rawName } = decodedName;
   const safeInnerName = sanitizeZipInnerName(rawName);
+
+  if (decodedName.invalidUtf8) {
+    return {
+      issue: {
+        detail: `Inner entry "${safeInnerName}" declares UTF-8 filename flag (bit 11) but contains invalid UTF-8 bytes.`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      },
+    };
+  }
+
   const forbiddenUnixFileType = getForbiddenZipUnixFileType(
     externalFileAttributes
   );
@@ -1930,6 +2457,7 @@ const inspectAttachmentEntryPayload = ({
   normalizedPath,
   record,
   remainingBytes,
+  requireOoxmlXlsx,
 }) => {
   const effectiveRemainingBytes = Math.min(
     remainingBytes,
@@ -2088,7 +2616,9 @@ const inspectAttachmentEntryPayload = ({
 
   if (hasInnerZipMagicSignature(data)) {
     const isInnerXlsxCandidate =
-      depth === 0 && /\.xlsx$/iu.test(record.rawName.trim());
+      !requireOoxmlXlsx &&
+      depth === 0 &&
+      /\.xlsx$/iu.test(record.rawName.trim());
 
     if (isInnerXlsxCandidate && isLocalFileHeaderMagic(data)) {
       const xlsxIssues = inspectAttachmentZipBytes(
@@ -2129,6 +2659,7 @@ const inspectSingleAttachmentEntry = ({
   normalizedPath,
   record,
   remainingBytes,
+  requireOoxmlXlsx,
 }) => {
   if (hasUnsafeZipPath(record.rawName)) {
     return {
@@ -2213,6 +2744,8 @@ const inspectSingleAttachmentEntry = ({
   }
 
   const lfhNameBytes = buffer.subarray(lfhNameStart, lfhExtraStart);
+  const lfhIsUtf8 = (lfhFlags & ZIP_UTF8_FLAG) !== 0;
+  const cdIsUtf8 = (record.cdFlags & ZIP_UTF8_FLAG) !== 0;
   const lfhHasDataDescriptor = (lfhFlags & ZIP_DATA_DESCRIPTOR_FLAG) !== 0;
   const cdHasDataDescriptor = (record.cdFlags & ZIP_DATA_DESCRIPTOR_FLAG) !== 0;
   const lfhDataDescriptorValid =
@@ -2224,6 +2757,7 @@ const inspectSingleAttachmentEntry = ({
   if (
     Buffer.compare(lfhNameBytes, record.nameBytes) !== 0 ||
     lfhMethod !== record.cdMethod ||
+    lfhIsUtf8 !== cdIsUtf8 ||
     lfhHasDataDescriptor !== cdHasDataDescriptor ||
     (lfhHasDataDescriptor
       ? !lfhDataDescriptorValid
@@ -2241,6 +2775,15 @@ const inspectSingleAttachmentEntry = ({
     };
   }
 
+  const span = {
+    cdCompressedSize: record.cdCompressedSize,
+    cdCrc32: record.cdCrc32,
+    cdUncompressedSize: record.cdUncompressedSize,
+    dataEnd,
+    hasDataDescriptor: cdHasDataDescriptor,
+    start: localHeaderOffset,
+  };
+
   if (record.rawName.endsWith("/") || record.rawName.endsWith("\\")) {
     return {
       actualBytesCount: 0,
@@ -2251,6 +2794,7 @@ const inspectSingleAttachmentEntry = ({
         normalizedPath,
         record,
       }),
+      span,
     };
   }
 
@@ -2262,17 +2806,21 @@ const inspectSingleAttachmentEntry = ({
         kind: "nested_zip",
         path: normalizedPath,
       },
+      span,
     };
   }
 
-  return inspectAttachmentEntryPayload({
+  const payloadResult = inspectAttachmentEntryPayload({
     budget,
     compressedSlice: buffer.subarray(dataStart, dataEnd),
     depth,
     normalizedPath,
     record,
     remainingBytes,
+    requireOoxmlXlsx,
   });
+
+  return { ...payloadResult, span };
 };
 
 const inspectAttachmentZipBytes = (
@@ -2344,6 +2892,7 @@ const inspectAttachmentZipBytes = (
   let totalUncompressed = 0;
   let hasContentTypesXml = false;
   let hasXlWorkbookXml = false;
+  const entrySpans = [];
 
   for (let i = 0; i < totalEntries; i += 1) {
     const parsed = parseAttachmentCdRecord(
@@ -2368,10 +2917,15 @@ const inspectAttachmentZipBytes = (
       normalizedPath,
       record,
       remainingBytes: MAX_ATTACHMENT_ZIP_UNCOMPRESSED_BYTES - totalUncompressed,
+      requireOoxmlXlsx,
     });
 
     if (entryResult.issue) {
       return [entryResult.issue];
+    }
+
+    if (entryResult.span) {
+      entrySpans.push(entryResult.span);
     }
 
     if (!record.rawName.endsWith("/") && !record.rawName.endsWith("\\")) {
@@ -2398,12 +2952,31 @@ const inspectAttachmentZipBytes = (
     ];
   }
 
+  const layoutError = validateZipEntryLayout(
+    buffer,
+    entrySpans,
+    cdOffset,
+    false
+  );
+
+  if (layoutError !== null) {
+    return [
+      {
+        detail: `Attachment ZIP layout error: ${layoutError}`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      },
+    ];
+  }
+
   if (requireOoxmlXlsx && (!hasContentTypesXml || !hasXlWorkbookXml)) {
     return [
       {
         detail:
-          "Inner .xlsx entry begins with a ZIP signature but lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); disguised nested ZIPs are forbidden.",
-        kind: "nested_zip",
+          depth === 0
+            ? "Attachment .xlsx file lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); malformed or disguised ZIP archives are forbidden."
+            : "Inner .xlsx entry begins with a ZIP signature but lacks required OOXML workbook parts ([Content_Types].xml and xl/workbook.xml); disguised nested ZIPs are forbidden.",
+        kind: depth === 0 ? "malformed_or_hostile_zip" : "nested_zip",
         path: normalizedPath,
       },
     ];
@@ -2996,7 +3569,7 @@ const ingestAttachmentOrTopDir = ({
       rawPath.includes("\\") ||
       fileName.startsWith(".") ||
       fileName.trim().length === 0 ||
-      /[\p{Cc}\p{Cf}]/u.test(fileName)
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(fileName)
     ) {
       state.attachmentIssues.push({
         kind: "dotfile_or_invalid_name",
@@ -3030,14 +3603,32 @@ const ingestAttachmentOrTopDir = ({
       return true;
     }
 
-    if (ext === ".zip" && bytes) {
+    if (ext === ".zip") {
       state.attachmentIssues.push(
         ...inspectAttachmentZipBytes(
-          bytes,
+          bytes ?? new Uint8Array(0),
           normalizedPath,
-          state.attachmentZipBudget
+          state.attachmentZipBudget,
+          0,
+          false
         )
       );
+    } else if (ext === ".xlsx") {
+      state.attachmentIssues.push(
+        ...inspectAttachmentZipBytes(
+          bytes ?? new Uint8Array(0),
+          normalizedPath,
+          state.attachmentZipBudget,
+          0,
+          true
+        )
+      );
+    } else if (bytes && hasInnerZipMagicSignature(bytes)) {
+      state.attachmentIssues.push({
+        detail: `Attachment "${sanitizeLoaderDisplay(fileName, 80)}" has a ${ext} extension but begins with a ZIP archive signature (PK\\x03\\x04 / PK\\x05\\x06 / PK\\x07\\x08); disguised ZIP archives are forbidden.`,
+        kind: "malformed_or_hostile_zip",
+        path: normalizedPath,
+      });
     }
 
     return true;
@@ -3133,7 +3724,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "reportPackage.json",
         filePath: normalizedPath,
-        reason: `Manifest file "${fileName}" must use exact casing "reportPackage.json" inside META-INF/.`,
+        reason: `Manifest file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "reportPackage.json" inside META-INF/.`,
       });
     }
 
@@ -3167,7 +3758,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "report.json",
         filePath: normalizedPath,
-        reason: `Report descriptor "${fileName}" must use exact lowercase filename "report.json" inside reports/.`,
+        reason: `Report descriptor "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase filename "report.json" inside reports/.`,
       });
     }
 
@@ -3212,7 +3803,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "FootNotes.csv",
         filePath: normalizedPath,
-        reason: `Footnotes file "${fileName}" must use exact casing "FootNotes.csv" inside reports/.`,
+        reason: `Footnotes file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "FootNotes.csv" inside reports/.`,
       });
     }
 
@@ -3259,7 +3850,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "parameters.csv",
         filePath: normalizedPath,
-        reason: `Parameters file "${fileName}" must use exact lowercase filename "parameters.csv".`,
+        reason: `Parameters file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase filename "parameters.csv".`,
       });
     }
 
@@ -3320,7 +3911,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "FilingIndicators.csv",
         filePath: normalizedPath,
-        reason: `Filing indicators file "${fileName}" must use exact casing "FilingIndicators.csv".`,
+        reason: `Filing indicators file "${sanitizeLoaderDisplay(fileName, 96)}" must use exact casing "FilingIndicators.csv".`,
       });
     }
 
@@ -3371,7 +3962,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
           actualName: fileName,
           expectedName,
           filePath: normalizedPath,
-          reason: `Template CSV "${fileName}" must use exact lowercase EBA filename "${expectedName}".`,
+          reason: `Template CSV "${sanitizeLoaderDisplay(fileName, 96)}" must use exact lowercase EBA filename "${expectedName}".`,
         });
       }
 
@@ -3382,7 +3973,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
           actualName: fileName,
           expectedName: `reports/${expectedName}`,
           filePath: normalizedPath,
-          reason: `Template CSV "${normalizedPath}" must be placed inside the "reports/" directory.`,
+          reason: `Template CSV "${sanitizeLoaderDisplay(normalizedPath, 160)}" must be placed inside the "reports/" directory.`,
         });
       }
 
@@ -3412,7 +4003,7 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         actualName: fileName,
         expectedName: "b_01.01.csv..b_99.01.csv",
         filePath: normalizedPath,
-        reason: `Unexpected or invalid CSV filename "${fileName}" inside reports/. Expected b_01.01.csv through b_99.01.csv, parameters.csv, or FilingIndicators.csv.`,
+        reason: `Unexpected or invalid CSV filename "${sanitizeLoaderDisplay(fileName, 96)}" inside reports/. Expected b_01.01.csv through b_99.01.csv, parameters.csv, or FilingIndicators.csv.`,
       });
 
       return;
@@ -4046,6 +4637,10 @@ const readBoundedGleifJsonResponse = async (response) => {
 
         const chunk =
           value instanceof Uint8Array ? value : new Uint8Array(value);
+
+        if (chunk.byteLength === 0) {
+          continue;
+        }
 
         if (totalBytes + chunk.byteLength > MAX_GLEIF_RESPONSE_BYTES) {
           await reader.cancel().catch(() => {});
@@ -6354,66 +6949,90 @@ const buildActionReportJsonIssueDiag = (issue, filePath) => {
       };
     }
     case "extends_https_protocol": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Change https:// to canonical http:// in reports/report.json documentInfo.extends: ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] (XBRL taxonomy identifiers are URI strings, not HTTPS URLs).`,
-        message: `reports/report.json uses https:// in documentInfo.extends (${JSON.stringify(issue.value ?? "")}); EBA XBRL taxonomy identifiers require exact canonical http:// ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
+        message: `reports/report.json uses https:// in documentInfo.extends (${safeValue}); EBA XBRL taxonomy identifiers require exact canonical http:// ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_legacy_3_5": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Update reports/report.json documentInfo.extends from retired draft 3.5 to EBA 4.0: ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
-        message: `reports/report.json references retired legacy DORA 3.5 taxonomy URI (${JSON.stringify(issue.value ?? "")}); Q1 2027 (2026-12-31) submissions require EBA 4.0 ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
+        message: `reports/report.json references retired legacy DORA 3.5 taxonomy URI (${safeValue}); Q1 2027 (2026-12-31) submissions require EBA 4.0 ("${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}").`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_unapplied_4_2": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Switch reports/report.json documentInfo.extends back to EBA 4.0 (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]); EBA explicitly announced Reporting Framework 4.2 will not be applied for DORA.`,
-        message: `reports/report.json references unapplied EBA 4.2 URI (${JSON.stringify(issue.value ?? "")}); EBA explicitly stated DORA 4.2 will not be applied and 2026-12-31 reporting remains on EBA 4.0.`,
+        message: `reports/report.json references unapplied EBA 4.2 URI (${safeValue}); EBA explicitly stated DORA 4.2 will not be applied and 2026-12-31 reporting remains on EBA 4.0.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_nonexistent_4_3_4_4": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Set reports/report.json documentInfo.extends to EBA 4.0 (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]); EBA 4.3 and 4.4 taxonomy packages contain 0 DORA modules and 2026-12-31 reporting remains on EBA 4.0.`,
-        message: `reports/report.json references non-existent EBA 4.3/4.4 DORA URI (${JSON.stringify(issue.value ?? "")}); EBA 4.3 and 4.4 taxonomy packages contain no DORA module and 2026-12-31 reporting remains on EBA 4.0.`,
+        message: `reports/report.json references non-existent EBA 4.3/4.4 DORA URI (${safeValue}); EBA 4.3 and 4.4 taxonomy packages contain no DORA module and 2026-12-31 reporting remains on EBA 4.0.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     case "extends_whitespace": {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Remove leading/trailing whitespace from documentInfo.extends so it equals ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] exactly.`,
-        message: `reports/report.json documentInfo.extends contains leading or trailing whitespace (${JSON.stringify(issue.value ?? "")}); exact canonical string "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" is required.`,
+        message: `reports/report.json documentInfo.extends contains leading or trailing whitespace (${safeValue}); exact canonical string "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" is required.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
       };
     }
     default: {
+      const safeValue = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
       return {
         column: "reports/report.json (extends)",
         filePath,
         guidance: `Set documentInfo.extends in reports/report.json strictly to ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"] with no trailing slash or whitespace.`,
-        message: `reports/report.json declares invalid documentInfo.extends URI (${JSON.stringify(issue.value ?? "")}); expected exact "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" per EBA Filing Rules v5.10 p. 60.`,
+        message: `reports/report.json declares invalid documentInfo.extends URI (${safeValue}); expected exact "${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}" per EBA Filing Rules v5.10 p. 60.`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
@@ -6425,16 +7044,20 @@ const buildActionReportJsonIssueDiag = (issue, filePath) => {
 const emitActionAttachmentIssue = (issue, acc) => {
   switch (issue.kind) {
     case "disallowed_top_level_dir": {
-      const dirName = issue.detail ?? issue.path;
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDirName = sanitizeActionDiagnosticToken(
+        issue.detail ?? issue.path,
+        96
+      );
       const caseHint =
-        dirName.toLowerCase() === "attachments"
-          ? ` Rename "${dirName}/" to exact lowercase "attachments/".`
+        safeDirName.toLowerCase() === "attachments"
+          ? ` Rename "${safeDirName}/" to exact lowercase "attachments/".`
           : "";
       pushDiag(acc, {
-        column: dirName,
+        column: safeDirName,
         filePath: issue.path,
         guidance: `Keep only META-INF/, reports/, and exact lowercase attachments/ directly inside the archive root folder per EBA Filing Rules v5.10 (pp. 59–61).${caseHint} Remove any other top-level folder.`,
-        message: `Disallowed top-level directory "${issue.path}" inside archive root (EBA Filing Rules v5.10 pp. 59–61 permits only META-INF/, reports/, and exact lowercase attachments/).`,
+        message: `Disallowed top-level directory "${safePath}" inside archive root (EBA Filing Rules v5.10 pp. 59–61 permits only META-INF/, reports/, and exact lowercase attachments/).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6443,12 +7066,13 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "nested_directory": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
       pushDiag(acc, {
         column: "attachments/",
         filePath: issue.path,
         guidance:
           "Place all attachment files directly inside <root>/attachments/ with zero nested subdirectories per EBA Filing Rules v5.10 (pp. 59–61).",
-        message: `Nested subdirectory or path "${issue.path}" inside attachments/ is forbidden by EBA Filing Rules v5.10 (pp. 59–61).`,
+        message: `Nested subdirectory or path "${safePath}" inside attachments/ is forbidden by EBA Filing Rules v5.10 (pp. 59–61).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6457,12 +7081,13 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "dotfile_or_invalid_name": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
       pushDiag(acc, {
         column: "attachments/",
         filePath: issue.path,
         guidance:
           "Use clean POSIX filenames without leading dots, backslashes, or control characters inside attachments/, ending in .pdf, .xlsx, .csv, or .zip.",
-        message: `Invalid or hidden attachment filename "${issue.path}" inside attachments/ violates EBA Filing Rules v5.10 (pp. 59–61).`,
+        message: `Invalid or hidden attachment filename "${safePath}" inside attachments/ violates EBA Filing Rules v5.10 (pp. 59–61).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6471,12 +7096,17 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "disallowed_extension": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeExt = sanitizeActionDiagnosticToken(
+        issue.detail ?? "unknown",
+        48
+      );
       pushDiag(acc, {
         column: issue.detail ?? "attachments/",
         filePath: issue.path,
         guidance:
           "Convert or remove disallowed attachment files; EBA Filing Rules v5.10 (pp. 59–61) allows only .pdf, .xlsx, .csv, and unencrypted flat .zip files inside attachments/ (macro-enabled .xlsm, legacy .xls, .docx, .exe, etc. are blocked).",
-        message: `Disallowed attachment file extension "${issue.detail ?? "unknown"}" at "${issue.path}" (EBA Filing Rules v5.10 pp. 59–61 allows only .pdf, .xlsx, .csv, or .zip).`,
+        message: `Disallowed attachment file extension "${safeExt}" at "${safePath}" (EBA Filing Rules v5.10 pp. 59–61 allows only .pdf, .xlsx, .csv, or .zip).`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6485,12 +7115,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "encrypted_zip": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "password-protected or encrypted ZIP entries are forbidden by EBA Filing Rules v5.10 (pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Repackage the attachment .zip without password protection or encryption (PKWARE ZipCrypto, strong encryption, and WinZip AES are forbidden by EBA Filing Rules v5.10 pp. 59–61).",
-        message: `Encrypted attachment ZIP detected at "${issue.path}": ${issue.detail ?? "password-protected or encrypted ZIP entries are forbidden by EBA Filing Rules v5.10 (pp. 59–61)."}`,
+        message: `Encrypted attachment ZIP detected at "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6499,12 +7135,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     case "nested_zip": {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "nested .zip files are forbidden by EBA Filing Rules v5.10 (pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Extract any inner .zip archive so attachments/*.zip contains only flat non-ZIP files (EBA Filing Rules v5.10 pp. 59–61 forbids zip-in-zip nesting).",
-        message: `Nested ZIP (zip-in-zip) detected inside "${issue.path}": ${issue.detail ?? "nested .zip files are forbidden by EBA Filing Rules v5.10 (pp. 59–61)."}`,
+        message: `Nested ZIP (zip-in-zip) detected inside "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6513,12 +7155,18 @@ const emitActionAttachmentIssue = (issue, acc) => {
       return;
     }
     default: {
+      const safePath = sanitizeActionDiagnosticToken(issue.path, 160);
+      const safeDetail = sanitizeActionDiagnosticToken(
+        issue.detail ??
+          "failed bounded ZIP integrity inspection (EBA Filing Rules v5.10 pp. 59–61).",
+        240
+      );
       pushDiag(acc, {
         column: "attachments/*.zip",
         filePath: issue.path,
         guidance:
           "Rebuild the attachment .zip with a standard compliant ZIP tool within bounded size/entry limits (no polyglot trailing data, path traversal, CRC faults, or ZIP-bomb compression ratios).",
-        message: `Malformed or unsafe attachment ZIP at "${issue.path}": ${issue.detail ?? "failed bounded ZIP integrity inspection (EBA Filing Rules v5.10 pp. 59–61)."}`,
+        message: `Malformed or unsafe attachment ZIP at "${safePath}": ${safeDetail}`,
         ruleCode: "EBA-V510-ATTACHMENTS",
         severity: "blocking",
         template: issue.path,
@@ -6619,12 +7267,16 @@ const validatePackageStructure = (pkg, acc) => {
 
   if (manifest.osArtifacts.length > 0) {
     has103Error = true;
+    const safeArtifacts = manifest.osArtifacts
+      .slice(0, 3)
+      .map((item) => sanitizeActionDiagnosticToken(item, 96))
+      .join(", ");
     pushDiag(acc, {
       column: "OS Artifacts",
       filePath: manifest.osArtifacts[0],
       guidance:
         "Remove stray OS artifacts (.DS_Store, __MACOSX/, Thumbs.db) before packaging the DORA RoI submission.",
-      message: `Found ${manifest.osArtifacts.length} stray OS artifact(s) (${manifest.osArtifacts.slice(0, 3).join(", ")}) that trigger EBA Error 103 rejections.`,
+      message: `Found ${manifest.osArtifacts.length} stray OS artifact(s) (${safeArtifacts}) that trigger EBA Error 103 rejections.`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -6665,10 +7317,11 @@ const validatePackageStructure = (pkg, acc) => {
     if (!manifest.rootFolderMatchesStem) {
       has103Error = true;
       const expectedStem = extractArchiveBaseStem(manifest.archiveName);
+      const safeExpectedStem = sanitizeActionDiagnosticToken(expectedStem, 160);
       pushDiag(acc, {
         column: "ZIP Root Folder",
         filePath: manifest.archiveName,
-        guidance: `Wrap META-INF/ and reports/ inside exactly one top-level directory named "${expectedStem}/" matching the outer .zip filename minus .zip character-for-character (case-sensitive).`,
+        guidance: `Wrap META-INF/ and reports/ inside exactly one top-level directory named "${safeExpectedStem}/" matching the outer .zip filename minus .zip character-for-character (case-sensitive).`,
         message: buildInnerDirMismatchMessage(
           expectedStem,
           manifest.rootFolders
@@ -6684,11 +7337,16 @@ const validatePackageStructure = (pkg, acc) => {
 
   for (const dup of duplicateEntries) {
     has103Error = true;
+    const safeDupKey = sanitizeActionDiagnosticToken(dup.key, 96);
+    const safeDupPaths = dup.paths
+      .slice(0, 5)
+      .map((item) => sanitizeActionDiagnosticToken(item, 96))
+      .join(", ");
     pushDiag(acc, {
       column: dup.key,
       filePath: dup.paths[0] ?? manifest.archiveName,
-      guidance: `Keep exactly one canonical copy of ${dup.key} in the package and remove all duplicate or nested backup copies (${dup.paths.join(", ")}).`,
-      message: `Duplicate archive entry detected for "${dup.key}" across ${dup.paths.length} paths (${dup.paths.join(", ")}), which causes shadowed tables/metadata and triggers NCA Error 103 rejections.`,
+      guidance: `Keep exactly one canonical copy of ${safeDupKey} in the package and remove all duplicate or nested backup copies (${safeDupPaths}).`,
+      message: `Duplicate archive entry detected for "${safeDupKey}" across ${dup.paths.length} paths (${safeDupPaths}), which causes shadowed tables/metadata and triggers NCA Error 103 rejections.`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -6699,12 +7357,13 @@ const validatePackageStructure = (pkg, acc) => {
 
   for (const badPath of nonCanonicalPaths) {
     has103Error = true;
+    const safeBadPath = sanitizeActionDiagnosticToken(badPath, 160);
     pushDiag(acc, {
       column: "ZIP Paths",
       filePath: badPath,
       guidance:
         'Place all metadata and template files strictly under canonical "<root>/META-INF/" and "<root>/reports/" directories without nested backup or duplicate folders.',
-      message: `Non-canonical nested archive path "${badPath}" detected; nested directories cannot shadow or substitute canonical META-INF/ or reports/ entries (EBA Error 103).`,
+      message: `Non-canonical nested archive path "${safeBadPath}" detected; nested directories cannot shadow or substitute canonical META-INF/ or reports/ entries (EBA Error 103).`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -6720,13 +7379,15 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
   let has809Error = false;
 
   for (const issue of pkg.encodingIssues) {
+    const safeIssuePath = sanitizeActionDiagnosticToken(issue.filePath, 160);
+
     if (issue.hasUtf8Bom) {
       has809Error = true;
       pushDiag(acc, {
         column: "UTF-8 BOM",
         filePath: issue.filePath,
-        guidance: `Re-save "${issue.filePath}" as UTF-8 without BOM (remove leading 0xEF 0xBB 0xBF bytes).`,
-        message: `UTF-8 Byte Order Mark (BOM) detected in "${issue.filePath}". EBA xBRL-CSV requires UTF-8 without BOM.`,
+        guidance: `Re-save "${safeIssuePath}" as UTF-8 without BOM (remove leading 0xEF 0xBB 0xBF bytes).`,
+        message: `UTF-8 Byte Order Mark (BOM) detected in "${safeIssuePath}". EBA xBRL-CSV requires UTF-8 without BOM.`,
         rowNumber: 1,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -6739,10 +7400,10 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
       pushDiag(acc, {
         column: "UTF-8 Encoding",
         filePath: issue.filePath,
-        guidance: `Convert "${issue.filePath}" strictly to valid UTF-8 encoding (without BOM) and remove any invalid byte sequences (e.g. Latin-1 / Windows-1252) or corrupted replacement (U+FFFD) characters (EBA Technical Check Error 306).`,
+        guidance: `Convert "${safeIssuePath}" strictly to valid UTF-8 encoding (without BOM) and remove any invalid byte sequences (e.g. Latin-1 / Windows-1252) or corrupted replacement (U+FFFD) characters (EBA Technical Check Error 306).`,
         message: issue.invalidUtf8
-          ? `Invalid UTF-8 byte sequence detected in "${issue.filePath}" (EBA Error 306: XBRL instance documents must use UTF-8 encoding).`
-          : `Unicode replacement character (U+FFFD) detected in "${issue.filePath}", indicating a corrupted non-UTF-8 encoding (EBA Error 306).`,
+          ? `Invalid UTF-8 byte sequence detected in "${safeIssuePath}" (EBA Error 306: XBRL instance documents must use UTF-8 encoding).`
+          : `Unicode replacement character (U+FFFD) detected in "${safeIssuePath}", indicating a corrupted non-UTF-8 encoding (EBA Error 306).`,
         rowNumber: 1,
         ruleCode: "Error 306",
         severity: "blocking",
@@ -6755,8 +7416,8 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
       pushDiag(acc, {
         column: "CSV Delimiter",
         filePath: issue.filePath,
-        guidance: `Export "${issue.filePath}" using standard comma (",") delimiters instead of regional Excel semicolons (";").`,
-        message: `Semicolon (";") delimiter detected in "${issue.filePath}". EBA xBRL-CSV requires RFC 4180 comma (",") delimiters.`,
+        guidance: `Export "${safeIssuePath}" using standard comma (",") delimiters instead of regional Excel semicolons (";").`,
+        message: `Semicolon (";") delimiter detected in "${safeIssuePath}". EBA xBRL-CSV requires RFC 4180 comma (",") delimiters.`,
         rowNumber: 1,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -6767,6 +7428,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
 
   for (const err of pkg.manifest.csvStructuralErrors ?? []) {
     has809Error = true;
+    const safeErrPath = sanitizeActionDiagnosticToken(err.filePath, 160);
 
     if (err.kind === "unclosed_quote") {
       pushDiag(acc, {
@@ -6774,7 +7436,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         filePath: err.filePath,
         guidance:
           'Close all RFC-4180 double-quoted fields properly (escape embedded quotes as "") so subsequent CSV rows are not swallowed.',
-        message: `Unclosed double quote reached end-of-file in "${err.filePath}" (EBA Error 809), which can silently merge or swallow subsequent rows.`,
+        message: `Unclosed double quote reached end-of-file in "${safeErrPath}" (EBA Error 809), which can silently merge or swallow subsequent rows.`,
         rowNumber: err.rowNumber,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -6786,7 +7448,7 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         filePath: err.filePath,
         guidance:
           "Ensure every non-empty CSV data row has the exact same number of comma-separated columns as the header row (quote fields containing commas and use dot decimals rather than unquoted decimal commas).",
-        message: `Ragged CSV row ${err.rowNumber ?? "?"} in "${err.filePath}": found ${err.actualColumns ?? "?"} column(s) instead of the ${err.expectedColumns ?? "?"} declared in the header row (EBA Error 809).`,
+        message: `Ragged CSV row ${err.rowNumber ?? "?"} in "${safeErrPath}": found ${err.actualColumns ?? "?"} column(s) instead of the ${err.expectedColumns ?? "?"} declared in the header row (EBA Error 809).`,
         rowNumber: err.rowNumber,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -6836,13 +7498,15 @@ const validateTableHeaders = (pkg, acc) => {
         continue;
       }
 
+      const safeHeaderDisplay = truncateActionDiagnosticField(rawHeader, 96);
+
       if (rawHeader !== rawHeader.trim() || !allowedSet.has(rawHeader)) {
-        invalidHeaders.push(JSON.stringify(rawHeader));
+        invalidHeaders.push(JSON.stringify(safeHeaderDisplay));
         continue;
       }
 
       if (seen.has(rawHeader)) {
-        invalidHeaders.push(`${JSON.stringify(rawHeader)} (duplicate)`);
+        invalidHeaders.push(`${JSON.stringify(safeHeaderDisplay)} (duplicate)`);
         continue;
       }
 
@@ -6913,13 +7577,14 @@ const validateLinkTableQamiFacts = (pkg, acc) => {
 
       hasQamiError = true;
       const isBlank = rawVal.trim().length === 0;
+      const safeRawVal = truncateActionDiagnosticField(rawVal, 96);
       pushDiag(acc, {
         column: spec.column,
         filePath: table.filePath,
         guidance: `Set ${spec.template}.${spec.column} (eba_met:qAMI, FactVariable ${spec.factVariableId}) to exact lowercase xBRL-CSV boolean "true" on every populated data row (never blank, uppercase "TRUE", or non-boolean text${spec.template === "B_03.03" ? "; B_03.03 intentionally uses c0031" : ""}).`,
         message: isBlank
           ? `Blank eba_met:qAMI boolean fact in ${spec.template}.${spec.column} (row ${row.rowNumber}): Arelle, CSSF, and EU NCAs read 0 XBRL facts without canonical lowercase "true".`
-          : `Non-canonical eba_met:qAMI boolean fact ${JSON.stringify(rawVal)} in ${spec.template}.${spec.column} (row ${row.rowNumber}): EBA 4.0 xBRL-CSV requires exact lowercase "true" or Arelle/CSSF/NCAs read 0 XBRL facts.`,
+          : `Non-canonical eba_met:qAMI boolean fact ${JSON.stringify(safeRawVal)} in ${spec.template}.${spec.column} (row ${row.rowNumber}): EBA 4.0 xBRL-CSV requires exact lowercase "true" or Arelle/CSSF/NCAs read 0 XBRL facts.`,
         rowNumber: row.rowNumber,
         ruleCode: "EBA-QAMI-FACT",
         severity: "blocking",
@@ -6951,10 +7616,11 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
   for (const issue of pkg.filenameIssues) {
     has720Error = true;
     reportedFilenamePaths.add(issue.filePath);
+    const safeIssuePath = sanitizeActionDiagnosticToken(issue.filePath, 160);
     pushDiag(acc, {
       column: "Filename",
       filePath: issue.filePath,
-      guidance: `Rename "${issue.filePath}" to exact lowercase EBA xBRL-CSV filename "${issue.expectedName}".`,
+      guidance: `Rename "${safeIssuePath}" to exact lowercase EBA xBRL-CSV filename "${issue.expectedName}".`,
       message: issue.reason,
       ruleCode: "Error 720",
       severity: "blocking",
@@ -6976,6 +7642,8 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
 
     has720Error = true;
     const fileName = strayPath.split("/").at(-1) ?? strayPath;
+    const safeFileName = sanitizeActionDiagnosticToken(fileName, 96);
+    const safeStrayPath = sanitizeActionDiagnosticToken(strayPath, 160);
     const containerLabel =
       pkg.manifest.sourceKind === "zip"
         ? "ZIP archive"
@@ -6985,7 +7653,7 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
       filePath: strayPath,
       guidance:
         "Remove all non-taxonomy stray files (such as executables, Thumbs.db, Office lock files, backups, or notes) from the xBRL-CSV package.",
-      message: `Unexpected non-taxonomy file "${fileName}" found inside ${containerLabel} at "${strayPath}" (EBA Error 720).`,
+      message: `Unexpected non-taxonomy file "${safeFileName}" found inside ${containerLabel} at "${safeStrayPath}" (EBA Error 720).`,
       ruleCode: "Error 720",
       severity: "blocking",
       template: strayPath,
@@ -7046,7 +7714,7 @@ const validateFilingIndicatorsColumns = (filingIndicators, filePath, acc) => {
 
     const { rawHeaders } = filingIndicators;
     const formattedHeaders = rawHeaders
-      .map((cell) => JSON.stringify(cell))
+      .map((cell) => JSON.stringify(truncateActionDiagnosticField(cell, 96)))
       .join(", ");
 
     let message = `Invalid FilingIndicators.csv header row: found [${formattedHeaders}] instead of the exact case-sensitive, whitespace-free header "templateID,reported" (EBA Error 702).`;
@@ -7129,6 +7797,7 @@ const validateFilingIndicators = (pkg, acc) => {
 
   for (const row of pkg.filingIndicators.rows) {
     const rawId = row.templateId.trim();
+    const safeRawId = sanitizeActionDiagnosticToken(rawId, 96);
     const upperCode = rawId.toUpperCase();
     const firstRow = seenRowByUpperCode.get(upperCode);
 
@@ -7137,8 +7806,8 @@ const validateFilingIndicators = (pkg, acc) => {
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Remove duplicate templateID row "${rawId}" on line ${row.rowNumber} in reports/FilingIndicators.csv so each template appears exactly once.`,
-        message: `Duplicate templateID "${rawId}" on row ${row.rowNumber} in FilingIndicators.csv (first declared on row ${firstRow}).`,
+        guidance: `Remove duplicate templateID row "${safeRawId}" on line ${row.rowNumber} in reports/FilingIndicators.csv so each template appears exactly once.`,
+        message: `Duplicate templateID "${safeRawId}" on row ${row.rowNumber} in FilingIndicators.csv (first declared on row ${firstRow}).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 703",
         severity: "blocking",
@@ -7156,7 +7825,7 @@ const validateFilingIndicators = (pkg, acc) => {
         filePath,
         guidance:
           "Use exact uppercase ITS (EU) 2024/2956 template codes from B_01.01 through B_99.01.",
-        message: `Unrecognized templateID "${rawId}" in FilingIndicators.csv.`,
+        message: `Unrecognized templateID "${safeRawId}" in FilingIndicators.csv.`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -7169,11 +7838,14 @@ const validateFilingIndicators = (pkg, acc) => {
 
     if (row.templateId !== rawId) {
       has808Error = true;
+      const safeTemplateIdJson = JSON.stringify(
+        truncateActionDiagnosticField(row.templateId, 96)
+      );
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Remove leading or trailing whitespace from templateID ${JSON.stringify(row.templateId)} and use exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
-        message: `Whitespace-padded templateID ${JSON.stringify(row.templateId)} in FilingIndicators.csv; expected exact "${upperCode}" without spaces (EBA Error 808).`,
+        guidance: `Remove leading or trailing whitespace from templateID ${safeTemplateIdJson} and use exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
+        message: `Whitespace-padded templateID ${safeTemplateIdJson} in FilingIndicators.csv; expected exact "${upperCode}" without spaces (EBA Error 808).`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -7184,8 +7856,8 @@ const validateFilingIndicators = (pkg, acc) => {
       pushDiag(acc, {
         column: "templateID",
         filePath,
-        guidance: `Change templateID "${rawId}" to exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
-        message: `Template code "${rawId}" in FilingIndicators.csv must use exact uppercase "${upperCode}".`,
+        guidance: `Change templateID "${safeRawId}" to exact uppercase "${upperCode}" in reports/FilingIndicators.csv.`,
+        message: `Template code "${safeRawId}" in FilingIndicators.csv must use exact uppercase "${upperCode}".`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -7376,7 +8048,10 @@ const validateParameters = (pkg, acc) => {
 
         if (b0101Leis.size > 0 && !b0101Leis.has(leiPart.toUpperCase())) {
           has714Error = true;
-          const reportedList = [...b0101Leis].join(", ");
+          const reportedList = [...b0101Leis]
+            .slice(0, 5)
+            .map((value) => sanitizeActionDiagnosticToken(value, 96))
+            .join(", ");
           pushDiag(acc, {
             column: "entityID",
             filePath,
@@ -7673,6 +8348,8 @@ const validateCountryEnumCell = ({
     return null;
   }
 
+  const safeRaw = sanitizeActionDiagnosticToken(raw, 96);
+
   if (!raw.startsWith("eba_GA:")) {
     const stripped = raw.replace(/^eba_ga:/iu, "").toUpperCase();
     const suggestion = ISO_COUNTRY_CODES.has(stripped)
@@ -7682,7 +8359,7 @@ const validateCountryEnumCell = ({
       column,
       filePath,
       guidance: `Prefix ISO 3166-1 alpha-2 country codes in ${template}.${column} with exact "eba_GA:" (e.g. "${suggestion}").`,
-      message: `Unprefixed or improperly cased country enum "${raw}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_GA:<ISO2>" prefix.`,
+      message: `Unprefixed or improperly cased country enum "${safeRaw}" in ${template}.${column}; EBA DPM 4.0 requires exact "eba_GA:<ISO2>" prefix.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -7701,7 +8378,7 @@ const validateCountryEnumCell = ({
       guidance: allowNotApplicableCode
         ? `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE) or "eba_GA:qx2007" (Not applicable).`
         : `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE).`,
-      message: `Invalid ISO 3166-1 alpha-2 country code "${raw}" in ${template}.${column}.`,
+      message: `Invalid ISO 3166-1 alpha-2 country code "${safeRaw}" in ${template}.${column}.`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -8681,11 +9358,14 @@ const validatePrimaryKeys = (pkg, acc) => {
         seenKeys.set(compositeKey, row.rowNumber);
       } else {
         primaryKeyErrors += 1;
+        const safeKeyDisplay = uniqueKeyParts
+          .map((part) => sanitizeActionDiagnosticToken(part, 96))
+          .join(" / ");
         pushDiag(acc, {
           column: uniqueColumns.join(" + "),
           filePath: table.filePath,
           guidance: `Ensure every primary key (${uniqueColumns.join(", ")}) in ${code} is unique or deduplicate repeated rows.`,
-          message: `Duplicate primary key "${uniqueKeyParts.join(" / ")}" on row ${row.rowNumber} in ${code} (first seen on row ${firstRow}).`,
+          message: `Duplicate primary key "${safeKeyDisplay}" on row ${row.rowNumber} in ${code} (first seen on row ${firstRow}).`,
           rowNumber: row.rowNumber,
           ruleCode: "R805",
           severity: "blocking",
@@ -9127,6 +9807,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       );
       const contractRef =
         readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`;
+      const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 96);
+      const safeStorageFlag = sanitizeActionDiagnosticToken(storageFlag, 48);
 
       if (storageLocation.length === 0) {
         hasConditionalError = true;
@@ -9135,7 +9817,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0202.filePath,
           guidance:
             'Populate B_02.02.c0150 (location of storage of data at rest) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
-          message: `Missing required location of storage of data at rest (c0150) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
+          message: `Missing required location of storage of data at rest (c0150) for contract "${safeContractRef}" where data storage (c0140="${safeStorageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.02-C0150",
           severity: "blocking",
@@ -9150,7 +9832,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0202.filePath,
           guidance:
             'Populate B_02.02.c0160 (location of management / processing of data) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
-          message: `Missing required data management/processing location (c0160) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
+          message: `Missing required data management/processing location (c0160) for contract "${safeContractRef}" where data storage (c0140="${safeStorageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.02-C0160",
           severity: "blocking",
@@ -9167,6 +9849,11 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     for (const row of b0102.rows) {
       const rawCurrency = readCell(row.values, ["c0100"]);
       const totalAssets = readCell(row.values, ["c0110"]);
+      const safeEntityRef = sanitizeActionDiagnosticToken(
+        readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`,
+        96
+      );
+      const safeTotalAssets = sanitizeActionDiagnosticToken(totalAssets, 96);
 
       if (totalAssets.length > 0 && rawCurrency.length === 0) {
         hasConditionalError = true;
@@ -9175,7 +9862,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0102.filePath,
           guidance:
             "Populate B_01.02.c0100 with a valid EBA ISO 4217 currency code (e.g. eba_CU:EUR) whenever Total Assets (c0110) is reported (EBA 4.0 rule v8803_m).",
-          message: `Rule v8803_m: Missing mandatory currency (c0100) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" where Total Assets (c0110="${totalAssets}") is reported in B_01.02.`,
+          message: `Rule v8803_m: Missing mandatory currency (c0100) for entity "${safeEntityRef}" where Total Assets (c0110="${safeTotalAssets}") is reported in B_01.02.`,
           rowNumber: row.rowNumber,
           ruleCode: "v8803_m",
           severity: "blocking",
@@ -9200,8 +9887,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
             "Populate a plain non-negative numeric Total Assets value in B_01.02.c0110 (e.g. 1387000000000 or 0) for every non-exempt financial entity in scope (EBA v8804_m / CSSF 2027 mandatory check).",
           message:
             totalAssets.length === 0
-              ? `Blank mandatory Total Assets (c0110) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" in B_01.02 (EBA v8804_m).`
-              : `Invalid non-numeric or negative Total Assets value "${totalAssets}" in B_01.02.c0110 (EBA v8804_m).`,
+              ? `Blank mandatory Total Assets (c0110) for entity "${safeEntityRef}" in B_01.02 (EBA v8804_m).`
+              : `Invalid non-numeric or negative Total Assets value "${safeTotalAssets}" in B_01.02.c0110 (EBA v8804_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_01.02-ASSETS",
           severity: "blocking",
@@ -9357,6 +10044,12 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       }
 
       const primaryRef = readCell(row.values, ["c0030"]);
+      const safeContractRef = sanitizeActionDiagnosticToken(
+        contractRef || `row ${row.rowNumber}`,
+        96
+      );
+      const safeContractType = sanitizeActionDiagnosticToken(contractType, 48);
+      const safePrimaryRef = sanitizeActionDiagnosticToken(primaryRef, 96);
 
       if (primaryRef.length === 0) {
         hasConditionalError = true;
@@ -9365,7 +10058,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0201.filePath,
           guidance:
             "Populate B_02.01.c0030 with the overarching contractual arrangement reference number (c0010 where c0020 = eba_CO:x2) for every subsequent or associated arrangement (eba_CO:x3) (EBA v8805_m).",
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" (${contractType}) is missing its mandatory overarching contract reference (c0030) (EBA v8805_m).`,
+          message: `Subsequent/associated contract "${safeContractRef}" (${safeContractType}) is missing its mandatory overarching contract reference (c0030) (EBA v8805_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -9384,7 +10077,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           filePath: b0201.filePath,
           guidance:
             "Reference the distinct overarching contractual arrangement (eba_CO:x2) in B_02.01.c0030 rather than referencing the contract itself.",
-          message: `Subsequent/associated contract "${contractRef}" references itself in overarching contract reference c0030.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references itself in overarching contract reference c0030.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -9400,8 +10093,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
         pushDiag(acc, {
           column: "c0030",
           filePath: b0201.filePath,
-          guidance: `Register overarching contract "${primaryRef}" in B_02.01.c0010 (with c0020 = eba_CO:x2) or correct c0030 on row ${row.rowNumber}.`,
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" references overarching contract "${primaryRef}" in c0030, which does not exist in B_02.01.`,
+          guidance: `Register overarching contract "${safePrimaryRef}" in B_02.01.c0010 (with c0020 = eba_CO:x2) or correct c0030 on row ${row.rowNumber}.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references overarching contract "${safePrimaryRef}" in c0030, which does not exist in B_02.01.`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -9412,11 +10105,15 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
       if (!isOverarchingContractType(referencedType)) {
         hasConditionalError = true;
+        const safeReferencedType = sanitizeActionDiagnosticToken(
+          referencedType || "(blank)",
+          48
+        );
         pushDiag(acc, {
           column: "c0030",
           filePath: b0201.filePath,
-          guidance: `Update B_02.01.c0030 on row ${row.rowNumber} to reference an overarching contractual arrangement (c0020 = eba_CO:x2), or update "${primaryRef}" c0020 to eba_CO:x2.`,
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" references "${primaryRef}" in c0030, which has contract type "${referencedType || "(blank)"}" instead of an overarching contractual arrangement (eba_CO:x2).`,
+          guidance: `Update B_02.01.c0030 on row ${row.rowNumber} to reference an overarching contractual arrangement (c0020 = eba_CO:x2), or update "${safePrimaryRef}" c0020 to eba_CO:x2.`,
+          message: `Subsequent/associated contract "${safeContractRef}" references "${safePrimaryRef}" in c0030, which has contract type "${safeReferencedType}" instead of an overarching contractual arrangement (eba_CO:x2).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
@@ -9504,9 +10201,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
           hasConditionalError = true;
           const entityName = entityNames.get(key);
-          const entityLabel = entityName
-            ? `"${info.displayId}" (${entityName})`
-            : `"${info.displayId}"`;
+          const safeDisplayId = sanitizeActionDiagnosticToken(
+            info.displayId,
+            96
+          );
+          const safeEntityName = entityName
+            ? sanitizeActionDiagnosticToken(entityName, 96)
+            : "";
+          const entityLabel = safeEntityName
+            ? `"${safeDisplayId}" (${safeEntityName})`
+            : `"${safeDisplayId}"`;
           const preview = info.rows.slice(0, 3).join(", ");
           const rowSummary =
             info.rows.length === 1
@@ -9518,7 +10222,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           pushDiag(acc, {
             column: "c0040",
             filePath: b0601?.filePath ?? "reports/b_06.01.csv",
-            guidance: `Define at least one function row in B_06.01 with c0040="${info.displayId}" (and a unique Function ID in c0010) so every financial entity appearing in B_02.02 is covered in this multi-entity Register of Information.`,
+            guidance: `Define at least one function row in B_06.01 with c0040="${safeDisplayId}" (and a unique Function ID in c0010) so every financial entity appearing in B_02.02 is covered in this multi-entity Register of Information.`,
             message: `Multi-entity function coverage gap: financial entity ${entityLabel} appears in B_02.02 (${rowSummary}) but has no function defined in B_06.01 (CSSF 2027 strict check).`,
             rowNumber: null,
             ruleCode: "B_06.01-FUNCTIONS",
@@ -9543,9 +10247,11 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       const chainKey = serializeCompositeKey(
         serviceType ? [contractRef, serviceType] : [contractRef]
       );
-      const chainLabel = serviceType
-        ? `${contractRef} (${serviceType})`
-        : contractRef;
+      const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 64);
+      const safeServiceType = sanitizeActionDiagnosticToken(serviceType, 32);
+      const chainLabel = safeServiceType
+        ? `${safeContractRef} (${safeServiceType})`
+        : safeContractRef;
       const rawRank = readCell(row.values, ["c0050"]);
       const isPositiveInt = /^\d+$/u.test(rawRank) && Number(rawRank) >= 1;
       const existing = byChain.get(chainKey) ?? {
@@ -9561,16 +10267,21 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     }
 
     for (const { entries, label } of byChain.values()) {
+      const safeLabel = sanitizeActionDiagnosticToken(label, 96);
       const sorted = [...entries].sort((a, b) => a.rank - b.rank);
 
       for (const invalidItem of sorted.filter((item) => item.rank < 1)) {
         hasConditionalError = true;
+        const safeRank = sanitizeActionDiagnosticToken(
+          invalidItem.rawRank || "(blank)",
+          48
+        );
         pushDiag(acc, {
           column: "c0050",
           filePath: b0502.filePath,
           guidance:
             "Renumber ICT service supply chain ranks per contract sequentially starting strictly at 1 (1 = direct provider, 2 = first-tier subcontractor, etc.) with zero gaps.",
-          message: `Contract "${label}" has invalid supply chain rank "${invalidItem.rawRank || "(blank)"}" on row ${invalidItem.rowNumber} (expected positive integer starting at 1).`,
+          message: `Contract "${safeLabel}" has invalid supply chain rank "${safeRank}" on row ${invalidItem.rowNumber} (expected positive integer starting at 1).`,
           rowNumber: invalidItem.rowNumber,
           ruleCode: "B_05.02-RANK",
           severity: "blocking",
@@ -9600,12 +10311,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
       if (firstRank.rank !== 1) {
         hasConditionalError = true;
+        const safeFirstRank = sanitizeActionDiagnosticToken(
+          firstRank.rawRank,
+          48
+        );
         pushDiag(acc, {
           column: "c0050",
           filePath: b0502.filePath,
           guidance:
             "Assign Rank 1 to the direct ICT third-party service provider for every contract in B_05.02, followed by contiguous subcontractor ranks (2, 3, ...) with zero gaps.",
-          message: `Contract "${label}" is missing Rank 1 (direct ICT provider); lowest reported rank is "${firstRank.rawRank}" on row ${firstRank.rowNumber}.`,
+          message: `Contract "${safeLabel}" is missing Rank 1 (direct ICT provider); lowest reported rank is "${safeFirstRank}" on row ${firstRank.rowNumber}.`,
           rowNumber: firstRank.rowNumber,
           ruleCode: "B_05.02-RANK",
           severity: "blocking",
@@ -9619,12 +10334,16 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
 
         if (item.rank !== expected) {
           hasConditionalError = true;
+          const safeRank = sanitizeActionDiagnosticToken(
+            item.rawRank || "(blank)",
+            48
+          );
           pushDiag(acc, {
             column: "c0050",
             filePath: b0502.filePath,
             guidance:
               "Renumber ICT service supply chain ranks per contract sequentially starting strictly at 1 (1 = direct provider, 2 = first-tier subcontractor, etc.) with zero gaps.",
-            message: `Contract "${label}" has non-consecutive supply chain rank "${item.rawRank || "(blank)"}" on row ${item.rowNumber} (expected ${expected}).`,
+            message: `Contract "${safeLabel}" has non-consecutive supply chain rank "${safeRank}" on row ${item.rowNumber} (expected ${expected}).`,
             rowNumber: item.rowNumber,
             ruleCode: "B_05.02-RANK",
             severity: "blocking",
@@ -9645,19 +10364,24 @@ const MAX_CYCLE_PATH_NODES = 8;
 const MAX_CYCLES_PER_CHAIN = 25;
 
 const formatBoundedCyclePath = (pathNodes, cycleStart, target) => {
+  const safeTarget = sanitizeActionDiagnosticToken(target, 64);
   const cycleLength = pathNodes.length - cycleStart;
 
   if (cycleLength <= MAX_CYCLE_PATH_NODES) {
-    return [...pathNodes.slice(cycleStart), target].join(" -> ");
+    return [
+      ...pathNodes
+        .slice(cycleStart)
+        .map((node) => sanitizeActionDiagnosticToken(node, 64)),
+      safeTarget,
+    ].join(" -> ");
   }
 
-  const preview = pathNodes.slice(
-    cycleStart,
-    cycleStart + MAX_CYCLE_PATH_NODES
-  );
+  const preview = pathNodes
+    .slice(cycleStart, cycleStart + MAX_CYCLE_PATH_NODES)
+    .map((node) => sanitizeActionDiagnosticToken(node, 64));
   const hiddenCount = cycleLength - MAX_CYCLE_PATH_NODES;
 
-  return `${preview.join(" -> ")} -> ... (+${hiddenCount} more) -> ${target}`;
+  return `${preview.join(" -> ")} -> ... (+${hiddenCount} more) -> ${safeTarget}`;
 };
 
 const buildB0502ChainAdjacency = (rows, chainHasRank1) => {
@@ -9795,13 +10519,15 @@ const detectB0502ChainCycles = (
             cycleStart,
             edge.target
           );
+          const safeChainLabel = sanitizeActionDiagnosticToken(chainLabel, 96);
+          const safeCyclePath = sanitizeActionDiagnosticToken(cyclePath, 240);
 
           pushDiag(acc, {
             column: "c0060",
             filePath,
             guidance:
               "Remove the circular subcontracting dependency in B_05.02 so each (contract, ICT service) supply chain forms a strict directed acyclic graph (DAG) rooted at Rank 1.",
-            message: `Directed subcontracting cycle detected in B_05.02 chain "${chainLabel}": ${cyclePath} (row ${edge.rowNumber}).`,
+            message: `Directed subcontracting cycle detected in B_05.02 chain "${safeChainLabel}": ${safeCyclePath} (row ${edge.rowNumber}).`,
             rowNumber: edge.rowNumber,
             ruleCode: "B_05.02-CYCLE",
             severity: "blocking",
@@ -9852,9 +10578,19 @@ const checkB0502DuplicateEdge = ({
     return 0;
   }
 
-  const edgeDesc = displayRecipient
-    ? `${displayProvider} -> ${displayRecipient}`
-    : displayProvider;
+  const safeProvider = sanitizeActionDiagnosticToken(displayProvider, 64);
+  const safeRecipient = displayRecipient
+    ? sanitizeActionDiagnosticToken(displayRecipient, 64)
+    : "";
+  const safeEdgeDesc = safeRecipient
+    ? `${safeProvider} -> ${safeRecipient}`
+    : safeProvider;
+  const safeChainLabel = sanitizeActionDiagnosticToken(chainLabel, 96);
+  const safeRawRank = sanitizeActionDiagnosticToken(rawRank || "(blank)", 48);
+  const safeFirstRank = sanitizeActionDiagnosticToken(
+    firstEdge.rawRank || "(blank)",
+    48
+  );
 
   if (firstEdge.canonicalRank !== canonicalRank) {
     if (rawPrimaryKey !== null) {
@@ -9866,7 +10602,7 @@ const checkB0502DuplicateEdge = ({
       filePath,
       guidance:
         "Consolidate duplicate B_05.02 subcontracting rows so each (contract, ICT service, provider, recipient) relationship is reported once at a single unambiguous supply-chain rank.",
-      message: `Duplicate subcontracting edge "${edgeDesc}" in B_05.02 chain "${chainLabel}" has conflicting ranks: "${rawRank || "(blank)"}" on row ${rowNumber} conflicts with "${firstEdge.rawRank || "(blank)"}" on row ${firstEdge.rowNumber}.`,
+      message: `Duplicate subcontracting edge "${safeEdgeDesc}" in B_05.02 chain "${safeChainLabel}" has conflicting ranks: "${safeRawRank}" on row ${rowNumber} conflicts with "${safeFirstRank}" on row ${firstEdge.rowNumber}.`,
       rowNumber,
       ruleCode: "B_05.02-DUP-EDGE",
       severity: "blocking",
@@ -9889,7 +10625,7 @@ const checkB0502DuplicateEdge = ({
     filePath,
     guidance:
       "Remove duplicate B_05.02 subcontracting rows whose provider/recipient identifiers or rank formatting (such as leading zeros or extra spaces) normalize to the same edge.",
-    message: `Duplicate subcontracting edge "${edgeDesc}" in B_05.02 chain "${chainLabel}" on row ${rowNumber} duplicates row ${firstEdge.rowNumber} after identifier/rank normalization ("${rawRank || "(blank)"}" vs "${firstEdge.rawRank || "(blank)"}").`,
+    message: `Duplicate subcontracting edge "${safeEdgeDesc}" in B_05.02 chain "${safeChainLabel}" on row ${rowNumber} duplicates row ${firstEdge.rowNumber} after identifier/rank normalization ("${safeRawRank}" vs "${safeFirstRank}").`,
     rowNumber,
     ruleCode: "B_05.02-DUP-EDGE",
     severity: "blocking",
@@ -9927,9 +10663,11 @@ const validateB0502SupplyChainGraph = (pkg, acc) => {
     const chainKey = serializeCompositeKey(
       serviceType ? [contractRef, serviceType] : [contractRef]
     );
-    const chainLabel = serviceType
-      ? `${contractRef} (${serviceType})`
-      : contractRef;
+    const safeContractRef = sanitizeActionDiagnosticToken(contractRef, 64);
+    const safeServiceType = sanitizeActionDiagnosticToken(serviceType, 32);
+    const chainLabel = safeServiceType
+      ? `${safeContractRef} (${safeServiceType})`
+      : safeContractRef;
 
     const chain = byChain.get(chainKey) ?? {
       hasRank1: false,
@@ -10807,13 +11545,17 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
     }
 
     if (drift.statusIssue) {
+      const safeRegistrationStatus = sanitizeActionDiagnosticToken(
+        record.registrationStatus ?? "UNKNOWN",
+        64
+      );
       pushDiag(acc, {
         column: leiColumn,
         filePath: item.filePath,
         guidance:
           "Renew the lapsed LEI or replace an inactive/retired LEI with the active surviving legal entity LEI.",
         message: record.found
-          ? `GLEIF LEI "${item.lei}" has non-ISSUED registration status "${record.registrationStatus ?? "UNKNOWN"}" (EBA ${ruleCode}).`
+          ? `GLEIF LEI "${item.lei}" has non-ISSUED registration status "${safeRegistrationStatus}" (EBA ${ruleCode}).`
           : `GLEIF LEI "${item.lei}" was not found in the official GLEIF registry (EBA ${ruleCode}).`,
         rowNumber: item.rowNumber,
         ruleCode,
@@ -10962,11 +11704,19 @@ const validateCrossTableLeiConsistency = (extractedLeis, acc) => {
 
         if (item.country.toUpperCase() !== normalizedBaseCountry) {
           const ruleCode = item.ruleCode ?? "VR_71";
+          const safeItemCountry = sanitizeActionDiagnosticToken(
+            item.country,
+            48
+          );
+          const safeBaseCountry = sanitizeActionDiagnosticToken(
+            baselineCountry.country,
+            48
+          );
           pushDiag(acc, {
             column: item.template === "B_05.01" ? "c0080" : "c0030",
             filePath: item.filePath,
             guidance: `Align the country code for LEI "${lei}" across B_01.01, B_01.02, and B_05.01 to match the official GLEIF jurisdiction (api.gleif.org).`,
-            message: `Cross-table LEI inconsistency for "${lei}": country "${item.country}" in ${item.template} (row ${item.rowNumber}) conflicts with "${baselineCountry.country}" in ${baselineCountry.template} (row ${baselineCountry.rowNumber}) (EBA ${ruleCode}).`,
+            message: `Cross-table LEI inconsistency for "${lei}": country "${safeItemCountry}" in ${item.template} (row ${item.rowNumber}) conflicts with "${safeBaseCountry}" in ${baselineCountry.template} (row ${baselineCountry.rowNumber}) (EBA ${ruleCode}).`,
             rowNumber: item.rowNumber,
             ruleCode,
             severity: "blocking",
@@ -11115,11 +11865,12 @@ const validateBaf705LeiDrift = (pkg, acc) => {
     }
 
     driftCount += 1;
+    const safeRawValue = sanitizeActionDiagnosticToken(rawValue, 96);
     pushDiag(acc, {
       column,
       filePath,
-      guidance: `Reconcile entity LEI "${rawValue}" in ${template}.${column} against B_01.01/B_01.02.c0010 (or register the in-scope entity in B_01.02) to clear BaFin MVP Type 705 / R807 rejection.`,
-      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: entity LEI "${rawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered entity LEI in B_01.01/B_01.02.`,
+      guidance: `Reconcile entity LEI "${safeRawValue}" in ${template}.${column} against B_01.01/B_01.02.c0010 (or register the in-scope entity in B_01.02) to clear BaFin MVP Type 705 / R807 rejection.`,
+      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: entity LEI "${safeRawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered entity LEI in B_01.01/B_01.02.`,
       rowNumber,
       ruleCode: "BAF-705-LEI-DRIFT",
       severity: "blocking",
@@ -11150,11 +11901,12 @@ const validateBaf705LeiDrift = (pkg, acc) => {
     }
 
     driftCount += 1;
+    const safeRawValue = sanitizeActionDiagnosticToken(rawValue, 96);
     pushDiag(acc, {
       column,
       filePath,
-      guidance: `Reconcile ICT provider LEI "${rawValue}" in ${template}.${column} against B_05.01.c0010 (or register the provider master row in B_05.01) to clear BaFin MVP Type 705 / R807 rejection.`,
-      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: ICT provider LEI "${rawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered provider LEI in B_05.01.`,
+      guidance: `Reconcile ICT provider LEI "${safeRawValue}" in ${template}.${column} against B_05.01.c0010 (or register the provider master row in B_05.01) to clear BaFin MVP Type 705 / R807 rejection.`,
+      message: `BaFin MVP Type 705 / R807 cross-table LEI drift: ICT provider LEI "${safeRawValue}" in ${template}.${column} (row ${rowNumber}) does not match any registered provider LEI in B_05.01.`,
       rowNumber,
       ruleCode: "BAF-705-LEI-DRIFT",
       severity: "blocking",
