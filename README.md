@@ -2,9 +2,9 @@
 
 [![EU DORA ITS 2024/2956](https://img.shields.io/badge/EU%20DORA-ITS%202024%2F2956-2563EB?style=flat-square)](https://dorafolio.zybric.com/validator) [![EBA DPM 4.0 xBRL-CSV](https://img.shields.io/badge/EBA%20DPM-4.0%20xBRL--CSV-0F172A?style=flat-square)](https://dorafolio.zybric.com/validator) [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE) [![Node 20 Zero Dependencies](https://img.shields.io/badge/Runtime-Node%2020%20Zero--Deps-0D9488?style=flat-square)](action.yml)
 
-Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.2.4`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
+Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.3.0`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
 
-- **101 deterministic EBA / ESA / NCA rule codes** (100 active checks + 1 non-blocking `v8887_m` deactivated-rule advisory; all 13 March 2025 deactivated EBA rules are excluded from blocking) — covers EBA 2025-04-28 master table & CSSF 2026-02 error guidance, EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.10 (including Rules 2.8, 2.18, 3.6, container & attachment rules), CSSF `ICTO004` 20 MB ZIP limit warning, `EBA.3.11` leading/trailing space detection, `Error 724` empty RoI blocking check, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, `B_99.01` closed-table limits, full active `v88xx_m` + `v22913_s` / `v23716_s` rules across `B_01.01`–`B_07.01`, `VR_2`/`VR_12`/`VR_16`/`VR_23`/`VR_71`/`VR_72`/`VR_77`/`VR_78`, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
+- **105 deterministic EBA / ESA / NCA rule codes** (104 active checks + 1 non-blocking `v8887_m` deactivated-rule advisory; all 13 March 2025 deactivated EBA rules are excluded from blocking) — covers EBA 2025-04-28 master table & CSSF 2026-02 error guidance, EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.6 & v5.10 (including Rules 2.8, 2.16.1, 2.18, 2.19, 3.6, inline decimals suffix, empty CSV headers, `FootNotes.csv` structural validation, and container/attachment rules), CSSF `ICTO004` 20 MB ZIP limit warning, `EBA.3.11` leading/trailing space detection, `Error 724` empty RoI blocking check, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, `B_99.01` closed-table limits, full active `v88xx_m` + `v22913_s` / `v23716_s` rules across `B_01.01`–`B_07.01`, `VR_2`/`VR_12`/`VR_16`/`VR_23`/`VR_71`/`VR_72`/`VR_77`/`VR_78`, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
 - **Zero runtime dependencies** — runs directly on Node 20+ built-ins (`dist/index.mjs`), with no `node_modules` supply-chain surface.
 - **Zero telemetry & zero network calls by default** — your ICT contracts, vendor lists, fees, and entity structures never leave your GitHub Actions runner. Optional live GLEIF LEI status lookup (`check-gleif`) defaults to `false`.
 - **Actionable CI output** — emits file/line GitHub Actions annotations, writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, sets structured outputs, and optionally exports **JSON** or **SARIF 2.1.0** for GitHub Code Scanning.
@@ -41,7 +41,7 @@ jobs:
           write-summary: "true"
 ```
 
-> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.2.4`), or pin to a specific tag (`@v1.2.4`) or commit SHA for strict reproducibility.
+> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.3.0`), or pin to a specific tag (`@v1.3.0`) or commit SHA for strict reproducibility.
 
 ### Example: Validate an Extracted Directory & Export SARIF 2.1.0 + JSON
 
@@ -83,7 +83,7 @@ steps:
 
 ---
 
-## Supported EBA DORA RoI Validation Rules (101 Rule Codes)
+## Supported EBA DORA RoI Validation Rules (105 Rule Codes)
 
 ### Container, Package Structure, Naming & Attachments
 
@@ -98,6 +98,7 @@ steps:
 | **`Error 809`** | UTF-8 BOM, Delimiters & CSV Integrity | Rejects UTF-8 BOM (`0xEF 0xBB 0xBF`), semicolon (`;`) delimiters, unclosed double quotes, and ragged CSV rows across package files. |
 | **`EBA.3.11`** | Leading/Trailing Space Detection | Warns whenever any raw CSV cell value starts or ends with space characters before trimming (per CSSF 2026-02 guidance p. 14 `EBA.3.11`). |
 | **`Error 801`** | EBA DPM 4.0 Table Headers | Enforces exact lowercase EBA DPM 4.0 column codes on line 1 of all 15 templates (including `B_03.01.c0030`, non-sequential `B_03.03.c0031`, and 19-column `B_99.01`), rejecting missing, duplicate, whitespace-padded, uppercase, unknown, or trailing empty headers. |
+| **`EBA-V56-EMPTY-HEADER`** | EBA Filing Rules v5.6 Empty CSV Headers | Blocks any empty or trailing Excel header cell on row 1 across all 15 `b_*.csv` templates, `FilingIndicators.csv`, `parameters.csv`, and `FootNotes.csv` when a header row is non-empty (EBA Filing Rules v5.6 p. 61). |
 | **`EBA-QAMI-FACT`** | Link-Table `eba_met:qAMI` Boolean Facts | Requires populated rows in `B_02.03` (`c0030`), `B_03.01` (`c0030`), and `B_03.03` (`c0031`) to declare the mandatory EBA 4.0 `eba_met:qAMI` column with exact lowercase `"true"` so Arelle, CSSF, and EU NCAs read non-zero XBRL facts. |
 
 ### Filing Indicators & Report Parameters
@@ -109,12 +110,15 @@ steps:
 | **`Error 704`** | Filing Indicator Boolean Values | Rejects non-canonical `reported` values in `reports/FilingIndicators.csv` (e.g. `TRUE`, `FALSE`, `1`, `0`, localized Excel `WAHR`/`VRAI`, whitespace-padded, or empty cells; requires exact lowercase English `true`). |
 | **`Error 808`** | All 15 Filing Indicators Required | Enforces that **all 15** ITS (EU) 2024/2956 templates (`B_01.01` through `B_99.01`) are declared in `reports/FilingIndicators.csv` with exact uppercase `templateID` and exact lowercase `reported=true` (rejecting `reported=false`, missing, unrecognized, or whitespace-padded codes — empty tables must be submitted as header-only UTF-8 CSV files). |
 | **`Error 723`** | Parameters Header Row | Enforces exact lowercase, whitespace-free, BOM-free, comma-delimited 2-column `"name,value"` header on line 1 of `reports/parameters.csv`. |
-| **`Error 714`** | Report Parameters & Entity Alignment (EBA Rule 2.8 & 3.6) | Validates `reports/parameters.csv` `entityID` strict lowercase `rs:` namespace scheme per EBA Filing Rule 2.8 (`rs:<20-CHAR-LEI>.IND/.CON/.SUB` in uppercase per EBA Filing Rules v5.10 Rule 3.6, rejecting unbound/wrong prefixes such as `lei:`, `sr:`, `RS:` or bare LEIs, matching `B_01.01.c0010`), valid `refPeriod` (`YYYY-MM-DD`, years `1970`–`2999`), exact `iso4217:<ISO3>` `baseCurrency`, and optional BCP 47 `baseLanguage`. |
+| **`Error 714`** | Report Parameters & Entity Alignment (EBA Rule 2.8 & 3.6) | Validates `reports/parameters.csv` `entityID` strict lowercase `rs:` namespace scheme per EBA Filing Rule 2.8 (`rs:<20-CHAR-LEI>.IND/.CON` in uppercase per EBA Filing Rules v5.10 Rule 3.6 — sub-consolidated reporting under DORA Art. 28(3) must use `.CON`, rejecting `.SUB`, unbound/wrong prefixes such as `lei:`, `sr:`, `RS:` or bare LEIs, matching `B_01.01.c0010`), valid `refPeriod` (`YYYY-MM-DD`, years `1970`–`2999`), exact `iso4217:<ISO3>` `baseCurrency`, and optional BCP 47 `baseLanguage`. |
 | **`Error 320`** | Instance Reference Date Validity | Blocks invalid or non-ISO `refPeriod` dates in `reports/parameters.csv` per EBA DPM Technical Check `320` (`FR 2.13`, `FR 2.10`). |
 | **`xbrlce:duplicateParameter`** | Duplicate Parameters | Rejects duplicate parameter rows in `reports/parameters.csv` (including whitespace-padded collisions that would otherwise overwrite earlier values). |
 | **`xbrlce:unreferencedParameter`** | EBA 4.0 Final Parameter Set | Rejects unreferenced or wrong-case keys in `reports/parameters.csv` (such as COREP/FINREP leftovers `decimalsPercentage` or `decimalsPure`), allowing only the 6 EBA 4.0 `dora.json` parameters (`entityID`, `refPeriod`, `baseCurrency`, `decimalsInteger`, `decimalsMonetary`, optional `baseLanguage`). |
 | **`xbrlce:invalidDecimalsValue`** | OIM xBRL-CSV Decimals Syntax | Enforces a canonical integer (e.g. `0`, `-3`, `-4`) or exact literal `#none` without surrounding whitespace, signed zero, or leading zeros for all `decimals*` parameters in `reports/parameters.csv`. |
 | **`EBA-2.18`** | EBA Rule 2.18 Decimals Precision Bounds | Enforces EBA Filing Rule 2.18 precision limits in `reports/parameters.csv`: `decimalsMonetary` must be a canonical integer `>= -4` or `#none` (rejecting `< -4` such as `-5`), and `decimalsInteger` must be `0` or `#none` (`IntegerItemType.Decimals`). |
+| **`EBA-2.19`** | EBA Rule 2.19 Forbidden `#nil` / `#empty` Literals | Blocks OIM `#nil` (`nilUsed`) and `#empty` (`emptyUsed`) string literals in any cell across all 15 templates — inapplicable cells must be left blank (`""`) per EBA Filing Rules v5.6 Rule 2.19. |
+| **`EBA-V56-DECIMALS-SUFFIX`** | EBA Filing Rules v5.6 Inline Decimals Suffix | Blocks inline OIM decimals suffixes (`d-N`, `dN`, `dINF`, e.g. `78920030d-4` or `1000dINF`) in numeric and monetary columns (`B_01.02.c0110`, `B_02.01.c0050`, `B_02.02.c0100–c0110`, `B_05.01.c0100`, `B_05.02.c0050`, `B_06.01.c0080–c0090`) per EBA Filing Rules v5.6 p. 61. |
+| **`EBA-2.16.1`** | EBA Rule 2.16.1 Conflicting Units for Same Key | Blocks duplicate primary-key rows in `B_01.02`, `B_02.01`, and `B_05.01` that report conflicting ISO 4217 currencies (`factsDifferingOnlyByUnit` / `allowedDuplicates = complete` per EBA Filing Rules v5.6 Rule 2.16.1). |
 
 ### Data Types, Dates, Closed-Domain Enumerations & Hierarchy Codes
 

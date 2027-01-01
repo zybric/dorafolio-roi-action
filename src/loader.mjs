@@ -867,6 +867,24 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         });
       }
 
+      const headerRow = parsedCsv.rows[0] ?? [];
+      const headerLength = headerRow.length;
+
+      for (let rowIndex = 1; rowIndex < parsedCsv.rows.length; rowIndex += 1) {
+        const row = parsedCsv.rows[rowIndex] ?? [];
+
+        if (headerLength > 0 && row.length !== headerLength) {
+          state.csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: headerLength,
+            filePath: normalizedPath,
+            kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        }
+      }
+
+      state.footNotesRawHeaders = [...headerRow];
       state.hasFootNotesCsv = true;
       state.footNotesCsvPath = normalizedPath;
     }
@@ -1079,6 +1097,7 @@ export const parsePackageFromEntries = (
     filingIndicators: null,
     filingIndicatorsPath: null,
     footNotesCsvPath: null,
+    footNotesRawHeaders: undefined,
     hasFilingIndicators: false,
     hasFootNotesCsv: false,
     hasParametersCsv: false,
@@ -1163,6 +1182,9 @@ export const parsePackageFromEntries = (
       ...(state.footNotesCsvPath
         ? { footNotesCsvPath: state.footNotesCsvPath }
         : {}),
+      ...(state.footNotesRawHeaders === undefined
+        ? {}
+        : { footNotesRawHeaders: state.footNotesRawHeaders }),
       hasFilingIndicators: state.hasFilingIndicators,
       ...(state.hasFootNotesCsv ? { hasFootNotesCsv: true } : {}),
       hasParametersCsv: state.hasParametersCsv,

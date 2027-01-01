@@ -10,7 +10,7 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.2.4";
+const ACTION_VERSION = "1.3.0";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -3822,6 +3822,24 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         });
       }
 
+      const headerRow = parsedCsv.rows[0] ?? [];
+      const headerLength = headerRow.length;
+
+      for (let rowIndex = 1; rowIndex < parsedCsv.rows.length; rowIndex += 1) {
+        const row = parsedCsv.rows[rowIndex] ?? [];
+
+        if (headerLength > 0 && row.length !== headerLength) {
+          state.csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: headerLength,
+            filePath: normalizedPath,
+            kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        }
+      }
+
+      state.footNotesRawHeaders = [...headerRow];
       state.hasFootNotesCsv = true;
       state.footNotesCsvPath = normalizedPath;
     }
@@ -4034,6 +4052,7 @@ const parsePackageFromEntries = (
     filingIndicators: null,
     filingIndicatorsPath: null,
     footNotesCsvPath: null,
+    footNotesRawHeaders: undefined,
     hasFilingIndicators: false,
     hasFootNotesCsv: false,
     hasParametersCsv: false,
@@ -4118,6 +4137,9 @@ const parsePackageFromEntries = (
       ...(state.footNotesCsvPath
         ? { footNotesCsvPath: state.footNotesCsvPath }
         : {}),
+      ...(state.footNotesRawHeaders === undefined
+        ? {}
+        : { footNotesRawHeaders: state.footNotesRawHeaders }),
       hasFilingIndicators: state.hasFilingIndicators,
       ...(state.hasFootNotesCsv ? { hasFootNotesCsv: true } : {}),
       hasParametersCsv: state.hasParametersCsv,
@@ -4889,6 +4911,11 @@ const CBI_ZIP_STEM_PATTERN =
 const UNDERSCORE_SCOPE_TYPO_PATTERN =
   /^[A-Z0-9]{18}[0-9]{2}_(?:IND|CON)(?:_|$)/iu;
 
+const SUB_SCOPE_ZIP_STEM_PATTERN = /^[A-Z0-9]{18}[0-9]{2}\.SUB(?:_|$)/iu;
+
+const EBA_SUB_PREFIX_PATTERN =
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.SUB_(?<country>[A-Z]{2})$/iu;
+
 const TIMESTAMP_17_PATTERN =
   /^(?<year>\d{4})(?<month>\d{2})(?<day>\d{2})(?<hour>\d{2})(?<minute>\d{2})(?<second>\d{2})(?<ms>\d{3})$/u;
 
@@ -4907,7 +4934,9 @@ const EBA_PREFIX_PATTERN =
 const EBA_SUFFIX_PATTERN =
   /^(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
 
-const DEFAULT_ZIP_NAMING_GUIDANCE = `Rename the outer .zip and its single matching inner root directory to "${EBA_ZIP_TEMPLATE_LABEL}" (using dot .IND or .CON, never _IND, and refreshing the 17-digit UTC millisecond timestamp on same-day resubmissions), or use the Ireland CBI format "${CBI_ZIP_TEMPLATE_LABEL}".`;
+const DEFAULT_ZIP_NAMING_GUIDANCE = `Rename the outer .zip and its single matching inner root directory to "${EBA_ZIP_TEMPLATE_LABEL}" (using dot .IND or .CON, never _IND or .SUB, and refreshing the 17-digit UTC millisecond timestamp on same-day resubmissions), or use the Ireland CBI format "${CBI_ZIP_TEMPLATE_LABEL}".`;
+
+const SUB_SCOPE_ZIP_NAMING_GUIDANCE = `Replace the unsupported ".SUB" scope suffix with ".CON" in the outer .zip filename, its matching inner root directory, and reports/parameters.csv entityID ("rs:<20-CHAR-LEI>.CON"). EBA DORA 4.0 Filing Rules only accept ".IND" or ".CON" (sub-consolidated reporting under DORA Art. 28(3) must use ".CON").`;
 
 const extractArchiveBaseStem = (archiveName) => {
   const raw = String(archiveName ?? "").trim();
@@ -5003,10 +5032,18 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
   }
 
   const issues = [];
+  const hasUnderscoreTypo = UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem);
+  const hasSubScopeTypo = SUB_SCOPE_ZIP_STEM_PATTERN.test(stem);
 
-  if (UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem)) {
+  if (hasUnderscoreTypo) {
     issues.push(
       'uses an underscore ("_IND"/"_CON") instead of the mandatory dot separator (".IND"/".CON") after the 20-character LEI'
+    );
+  }
+
+  if (hasSubScopeTypo) {
+    issues.push(
+      'uses unsupported ".SUB" scope suffix — EBA DORA 4.0 Filing Rules only accept ".IND" (individual) or ".CON" (consolidated); sub-consolidated reporting under DORA Art. 28(3) must use ".CON" instead of ".SUB"'
     );
   }
 
@@ -5026,8 +5063,10 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
 
   const { prefix, suffix } = doraSegmentMatch.groups;
 
-  if (!UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem)) {
-    const prefixMatch = prefix?.match(EBA_PREFIX_PATTERN);
+  if (!hasUnderscoreTypo) {
+    const prefixMatch = prefix?.match(
+      hasSubScopeTypo ? EBA_SUB_PREFIX_PATTERN : EBA_PREFIX_PATTERN
+    );
 
     if (!prefixMatch?.groups) {
       issues.push(
@@ -5167,7 +5206,9 @@ const validateNcaZipFileName = (archiveName) => {
   }
 
   return {
-    guidance: DEFAULT_ZIP_NAMING_GUIDANCE,
+    guidance: SUB_SCOPE_ZIP_STEM_PATTERN.test(stem)
+      ? SUB_SCOPE_ZIP_NAMING_GUIDANCE
+      : DEFAULT_ZIP_NAMING_GUIDANCE,
     message: diagnoseInvalidEbaZipStem(displayName, stem),
     stem,
     valid: false,
@@ -6404,7 +6445,9 @@ const collectClosedDomainEnumIssues = (pkg, context) => {
 // --- validator.mjs ---
 
 const ENTITY_ID_PARAM_PATTERN =
-  /^rs:(?<lei>[A-Z0-9]{18}(?:0[2-9]|[1-8][0-9]|9[0-8]))(?:\.(?:IND|CON|SUB))?$/u;
+  /^rs:(?<lei>[A-Z0-9]{18}(?:0[2-9]|[1-8][0-9]|9[0-8]))(?:\.(?:IND|CON))?$/u;
+const ENTITY_ID_SUB_SCOPE_PATTERN =
+  /^rs:(?<lei>[A-Z0-9]{18}(?:0[2-9]|[1-8][0-9]|9[0-8]))\.SUB$/iu;
 const PLAIN_NUMBER_PATTERN = /^-?\d+(?:\.\d+)?$/u;
 const STRICT_NON_NEGATIVE_NUMERIC_PATTERN = /^\d+(?:\.\d+)?$/u;
 const EBA_RULE_2_18_MIN_MONETARY_DECIMALS = -4;
@@ -6843,7 +6886,7 @@ const describeInvalidActionEntityId = (entityId) => {
   if (entityId.length === 0) {
     return {
       guidance:
-        "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+        "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual) or .CON (consolidated / sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
       message: "Missing required entityID parameter in parameters.csv.",
     };
   }
@@ -6853,8 +6896,8 @@ const describeInvalidActionEntityId = (entityId) => {
   if (entityId !== entityId.trim()) {
     return {
       guidance:
-        "Remove leading and trailing whitespace from entityID in reports/parameters.csv and format strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
-      message: `Invalid entityID "${safeEntityId}" in parameters.csv: contains forbidden leading or trailing whitespace; expected exact "rs:<20-CHAR-LEI>.IND/.CON/.SUB".`,
+        "Remove leading and trailing whitespace from entityID in reports/parameters.csv and format strictly as rs:<20-CHAR-LEI>.IND (individual) or .CON (consolidated / sub-consolidated) with uppercase ISO 17442 LEI, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: contains forbidden leading or trailing whitespace; expected exact "rs:<20-CHAR-LEI>.IND/.CON".`,
     };
   }
 
@@ -6864,7 +6907,7 @@ const describeInvalidActionEntityId = (entityId) => {
     return {
       guidance:
         'Prefix entityID with the exact lowercase "rs:" namespace required by EBA Filing Rule 2.8 and an uppercase 20-character ISO 17442 LEI (e.g. rs:7LTWFZYICNSX8D621K86.IND or rs:7LTWFZYICNSX8D621K86.CON).',
-      message: `Invalid entityID "${safeEntityId}" in parameters.csv: missing required lowercase "rs:" namespace prefix per EBA Filing Rule 2.8 (2.8: InappropriateScheme; expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB").`,
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: missing required lowercase "rs:" namespace prefix per EBA Filing Rule 2.8 (2.8: InappropriateScheme; expected "rs:<20-CHAR-LEI>.IND/.CON").`,
     };
   }
 
@@ -6874,8 +6917,16 @@ const describeInvalidActionEntityId = (entityId) => {
       sanitizeActionDiagnosticToken(rawPrefix, 32) || "(empty)";
 
     return {
-      guidance: `Replace unbound prefix "${prefixLabel}:" with the exact lowercase "rs:" namespace prefix required by EBA Filing Rule 2.8 (e.g. rs:7LTWFZYICNSX8D621K86.IND, .CON, or .SUB).`,
-      message: `Invalid entityID "${safeEntityId}" in parameters.csv: EBA Filing Rule 2.8 (2.8: InappropriateScheme / Unbound prefix: ${prefixLabel}). DORA RoI requires the exact lowercase "rs:" namespace prefix (expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB").`,
+      guidance: `Replace unbound prefix "${prefixLabel}:" with the exact lowercase "rs:" namespace prefix required by EBA Filing Rule 2.8 (e.g. rs:7LTWFZYICNSX8D621K86.IND or .CON).`,
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: EBA Filing Rule 2.8 (2.8: InappropriateScheme / Unbound prefix: ${prefixLabel}). DORA RoI requires the exact lowercase "rs:" namespace prefix (expected "rs:<20-CHAR-LEI>.IND/.CON").`,
+    };
+  }
+
+  if (ENTITY_ID_SUB_SCOPE_PATTERN.test(entityId)) {
+    return {
+      guidance:
+        'Replace the unsupported ".SUB" scope suffix with ".CON" in reports/parameters.csv entityID (e.g. rs:7LTWFZYICNSX8D621K86.CON) and in the outer .zip filename / inner root directory so both match (EBA DORA 4.0 Filing Rules only accept ".IND" or ".CON"; sub-consolidated reporting under DORA Art. 28(3) must use ".CON").',
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: ".SUB" is not a valid EBA DORA 4.0 scope suffix. EBA DORA 4.0 Filing Rules only accept ".IND" (individual) or ".CON" (consolidated); sub-consolidated reporting under DORA Art. 28(3) must use ".CON" instead of ".SUB".`,
     };
   }
 
@@ -6891,8 +6942,8 @@ const describeInvalidActionEntityId = (entityId) => {
 
   return {
     guidance:
-      "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
-    message: `Invalid entityID "${safeEntityId}" in parameters.csv; expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB" with uppercase ISO 17442 LEI.`,
+      "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual) or .CON (consolidated / sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+    message: `Invalid entityID "${safeEntityId}" in parameters.csv; expected "rs:<20-CHAR-LEI>.IND/.CON" with uppercase ISO 17442 LEI.`,
   };
 };
 
@@ -12763,6 +12814,379 @@ const validateLeadingTrailingSpacesEba311 = (pkg, acc) => {
   }
 };
 
+const OIM_INLINE_DECIMALS_SUFFIX_PATTERN =
+  /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?d(?:INF|-?\d+)$/u;
+
+const EBA_V56_NUMERIC_COLUMN_SPECS = [
+  { columns: ["c0110"], template: "B_01.02" },
+  { columns: ["c0050"], template: "B_02.01" },
+  { columns: ["c0100", "c0110"], template: "B_02.02" },
+  { columns: ["c0100"], template: "B_05.01" },
+  { columns: ["c0050"], template: "B_05.02" },
+  { columns: ["c0080", "c0090"], template: "B_06.01" },
+];
+
+const EBA_RULE_2_16_1_UNIT_TABLE_SPECS = [
+  { currencyColumn: "c0100", keyColumns: ["c0010"], template: "B_01.02" },
+  { currencyColumn: "c0040", keyColumns: ["c0010"], template: "B_02.01" },
+  { currencyColumn: "c0090", keyColumns: ["c0010"], template: "B_05.01" },
+];
+
+const stripIso4217Prefix = (raw) =>
+  String(raw ?? "")
+    .trim()
+    .replace(/^(?:iso4217|eba_CU):/iu, "")
+    .toUpperCase();
+
+const splitCsvHeaderLine = (rawHeaderLine) => {
+  const cleaned = rawHeaderLine.startsWith("\uFEFF")
+    ? rawHeaderLine.slice(1)
+    : rawHeaderLine;
+
+  if (cleaned.trim().length === 0) {
+    return [];
+  }
+
+  let commaCount = 0;
+  let semicolonCount = 0;
+  let inQuotes = false;
+
+  for (let index = 0; index < cleaned.length; index += 1) {
+    const ch = cleaned[index];
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleaned[index + 1] === '"') {
+          index += 1;
+        } else {
+          inQuotes = false;
+        }
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      commaCount += 1;
+    } else if (ch === ";") {
+      semicolonCount += 1;
+    }
+  }
+
+  const delimiter = semicolonCount > commaCount ? ";" : ",";
+  const cells = [];
+  let current = "";
+  inQuotes = false;
+
+  for (let index = 0; index < cleaned.length; index += 1) {
+    const ch = cleaned[index] ?? "";
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleaned[index + 1] === '"') {
+          current += '"';
+          index += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      cells.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+
+  cells.push(current);
+
+  return cells;
+};
+
+const findEmptyHeaderColumnPositions = (headers) => {
+  if (
+    !Array.isArray(headers) ||
+    headers.length === 0 ||
+    !headers.some((header) => String(header ?? "").trim().length > 0)
+  ) {
+    return [];
+  }
+
+  const positions = [];
+
+  for (const [index, header] of headers.entries()) {
+    if (String(header ?? "").trim().length === 0) {
+      positions.push(index + 1);
+    }
+  }
+
+  return positions;
+};
+
+const emitEmptyHeaderCellDiagnostic = ({
+  acc,
+  emptyPositions,
+  fileLabel,
+  filePath,
+  template,
+}) => {
+  const colLabel = emptyPositions
+    .slice(0, 4)
+    .map((pos) => `Column ${pos}`)
+    .join(", ");
+
+  pushDiag(acc, {
+    column: colLabel,
+    filePath,
+    guidance: `Remove all empty or trailing header columns (such as trailing commas exported by Excel) from line 1 of ${fileLabel} and align data rows to match (EBA Filing Rules v5.6 p.61).`,
+    message: `Empty CSV header cell(s) at column(s) ${emptyPositions.join(", ")} on row 1 of ${template} violate EBA Filing Rules v5.6 p.61 (xBRL-CSV reports extra rules): when a CSV header row is non-empty, no header column name may be empty.`,
+    rowNumber: 1,
+    ruleCode: "EBA-V56-EMPTY-HEADER",
+    severity: "blocking",
+    template,
+  });
+};
+
+const validateEbaV56EmptyHeaderCells = (pkg, acc) => {
+  let violationCount = 0;
+
+  for (const code of DORA_TEMPLATE_CODES) {
+    const table = pkg.tables[code];
+
+    if (!table) {
+      continue;
+    }
+
+    const emptyPositions = findEmptyHeaderColumnPositions(
+      table.rawHeaders ?? table.columns
+    );
+
+    if (emptyPositions.length > 0) {
+      violationCount += 1;
+      emitEmptyHeaderCellDiagnostic({
+        acc,
+        emptyPositions,
+        fileLabel: `reports/${code.toLowerCase()}.csv`,
+        filePath: table.filePath,
+        template: code,
+      });
+    }
+  }
+
+  if (pkg.filingIndicators) {
+    const emptyPositions = findEmptyHeaderColumnPositions(
+      pkg.filingIndicators.rawHeaders
+    );
+
+    if (emptyPositions.length > 0) {
+      violationCount += 1;
+      emitEmptyHeaderCellDiagnostic({
+        acc,
+        emptyPositions,
+        fileLabel: "reports/FilingIndicators.csv",
+        filePath:
+          pkg.filingIndicators.filePath ??
+          pkg.manifest.filingIndicatorsPath ??
+          "reports/FilingIndicators.csv",
+        template: "FilingIndicators.csv",
+      });
+    }
+  }
+
+  if (pkg.manifest.parametersRawHeaderLine !== undefined) {
+    const emptyPositions = findEmptyHeaderColumnPositions(
+      splitCsvHeaderLine(pkg.manifest.parametersRawHeaderLine)
+    );
+
+    if (emptyPositions.length > 0) {
+      violationCount += 1;
+      emitEmptyHeaderCellDiagnostic({
+        acc,
+        emptyPositions,
+        fileLabel: "reports/parameters.csv",
+        filePath: pkg.manifest.parametersPath ?? "reports/parameters.csv",
+        template: "parameters.csv",
+      });
+    }
+  }
+
+  if (pkg.manifest.footNotesRawHeaders) {
+    const emptyPositions = findEmptyHeaderColumnPositions(
+      pkg.manifest.footNotesRawHeaders
+    );
+
+    if (emptyPositions.length > 0) {
+      violationCount += 1;
+      emitEmptyHeaderCellDiagnostic({
+        acc,
+        emptyPositions,
+        fileLabel: "reports/FootNotes.csv",
+        filePath: pkg.manifest.footNotesCsvPath ?? "reports/FootNotes.csv",
+        template: "FootNotes.csv",
+      });
+    }
+  }
+
+  if (violationCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
+const validateEbaRule219NilEmptyLiterals = (pkg, acc) => {
+  let violationCount = 0;
+
+  for (const code of DORA_TEMPLATE_CODES) {
+    const table = pkg.tables[code];
+
+    if (!table || table.rows.length === 0) {
+      continue;
+    }
+
+    for (const row of table.rows) {
+      for (const [col, cellVal] of Object.entries(row.values)) {
+        const trimmed = String(cellVal ?? "").trim();
+
+        if (trimmed !== "#nil" && trimmed !== "#empty") {
+          continue;
+        }
+
+        violationCount += 1;
+        const ruleTag = trimmed === "#nil" ? "nilUsed" : "emptyUsed";
+
+        pushDiag(acc, {
+          column: col,
+          filePath: table.filePath,
+          guidance: `Leave inapplicable cells blank ("") in reports/${code.toLowerCase()}.csv instead of serializing OIM "${trimmed}" literals from ETL exports (EBA Filing Rules v5.6 Rule 2.19: nilUsed / emptyUsed).`,
+          message: `Forbidden OIM literal "${trimmed}" in ${code} ${col} (row ${row.rowNumber}) violates EBA Filing Rules v5.6 Rule 2.19 (${ruleTag}): inapplicable fields must be left blank/omitted, never serialized as "#nil" or "#empty".`,
+          rowNumber: row.rowNumber,
+          ruleCode: "EBA-2.19",
+          severity: "blocking",
+          template: code,
+        });
+      }
+    }
+  }
+
+  if (violationCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
+const validateEbaV56InlineDecimalsSuffix = (pkg, acc) => {
+  let violationCount = 0;
+
+  for (const spec of EBA_V56_NUMERIC_COLUMN_SPECS) {
+    const table = pkg.tables[spec.template];
+
+    if (!table || table.rows.length === 0) {
+      continue;
+    }
+
+    for (const row of table.rows) {
+      for (const col of spec.columns) {
+        const val = readCell(row.values, [col]);
+
+        if (val.length === 0 || !OIM_INLINE_DECIMALS_SUFFIX_PATTERN.test(val)) {
+          continue;
+        }
+
+        violationCount += 1;
+        const safeVal = sanitizeActionDiagnosticToken(val, 96);
+
+        pushDiag(acc, {
+          column: col,
+          filePath: table.filePath,
+          guidance: `Remove the inline OIM decimals suffix from "${safeVal}" in ${spec.template} ${col} (write the plain numeric value only) and declare global precision via decimalsMonetary or decimalsInteger in reports/parameters.csv (EBA Filing Rules v5.6 p.61 & Rule 2.18).`,
+          message: `Inline OIM decimals suffix "${safeVal}" in ${spec.template} ${col} (row ${row.rowNumber}) violates EBA Filing Rules v5.6 p.61 (xBRL-CSV reports extra rules): inline "Decimals suffix" notation (d-N, dN, dINF) is forbidden; precision must be declared in parameters.csv.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "EBA-V56-DECIMALS-SUFFIX",
+          severity: "blocking",
+          template: spec.template,
+        });
+      }
+    }
+  }
+
+  if (violationCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
+const validateEbaRule2161ConflictingUnits = (pkg, acc) => {
+  let conflictCount = 0;
+
+  for (const spec of EBA_RULE_2_16_1_UNIT_TABLE_SPECS) {
+    const table = pkg.tables[spec.template];
+
+    if (!table || table.rows.length < 2) {
+      continue;
+    }
+
+    const firstUnitByKey = new Map();
+
+    for (const row of table.rows) {
+      const keyParts = spec.keyColumns.map((col) =>
+        readCell(row.values, [col])
+      );
+
+      if (keyParts.some((part) => part.length === 0)) {
+        continue;
+      }
+
+      const rawCurrency = readCell(row.values, [spec.currencyColumn]);
+      const normalizedCurrency = stripIso4217Prefix(rawCurrency);
+
+      if (normalizedCurrency.length === 0) {
+        continue;
+      }
+
+      const compositeKey = serializeCompositeKey(keyParts);
+      const existing = firstUnitByKey.get(compositeKey);
+
+      if (!existing) {
+        firstUnitByKey.set(compositeKey, {
+          currency: normalizedCurrency,
+          rawCurrency,
+          rowNumber: row.rowNumber,
+        });
+        continue;
+      }
+
+      if (existing.currency !== normalizedCurrency) {
+        conflictCount += 1;
+        const safeKeyDisplay = keyParts
+          .map((part) => sanitizeActionDiagnosticToken(part, 96))
+          .join(" / ");
+        const safeCurrentCurrency = sanitizeActionDiagnosticToken(
+          rawCurrency,
+          48
+        );
+        const safeFirstCurrency = sanitizeActionDiagnosticToken(
+          existing.rawCurrency,
+          48
+        );
+
+        pushDiag(acc, {
+          column: spec.currencyColumn,
+          filePath: table.filePath,
+          guidance: `Consolidate monetary amounts for primary key "${safeKeyDisplay}" in ${spec.template} into a single reporting currency with one unique row per key so facts do not differ by unit (EBA Filing Rules v5.6 Rule 2.16.1: factsDifferingOnlyByUnit / allowedDuplicates = complete).`,
+          message: `Conflicting currency/unit "${safeCurrentCurrency}" on row ${row.rowNumber} vs. "${safeFirstCurrency}" on row ${existing.rowNumber} for primary key "${safeKeyDisplay}" in ${spec.template}.${spec.currencyColumn} violates EBA Filing Rules v5.6 Rule 2.16.1 (factsDifferingOnlyByUnit / allowedDuplicates = complete).`,
+          rowNumber: row.rowNumber,
+          ruleCode: "EBA-2.16.1",
+          severity: "blocking",
+          template: spec.template,
+        });
+      }
+    }
+  }
+
+  if (conflictCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
 const validateDoraPackage = (
   pkg,
   { gleifRecordsByLei, validatedAt = new Date().toISOString() } = {}
@@ -12779,6 +13203,7 @@ const validateDoraPackage = (
   validateLeadingTrailingSpacesEba311(pkg, acc);
   validateFilenamesAndTablePresence(pkg, acc);
   validateTableHeaders(pkg, acc);
+  validateEbaV56EmptyHeaderCells(pkg, acc);
   validateLinkTableQamiFacts(pkg, acc);
   const templatesDeclaredCount = validateFilingIndicators(pkg, acc);
   const paramLei = validateParameters(pkg, acc);
@@ -12787,9 +13212,12 @@ const validateDoraPackage = (
   validateEsaError503HierarchyCodes(pkg, acc);
   validateClosedDomainEnums(pkg, acc);
   validatePrimaryKeys(pkg, acc);
+  validateEbaRule2161ConflictingUnits(pkg, acc);
   validateForeignKeys(pkg, acc);
   validateBaf705LeiDrift(pkg, acc);
   validateDqPlaceholders(pkg, acc);
+  validateEbaRule219NilEmptyLiterals(pkg, acc);
+  validateEbaV56InlineDecimalsSuffix(pkg, acc);
   validateConditionalAndSupplyChainRules(pkg, acc);
   validateEbaMasterV88xxAndSignRules(pkg, acc);
   validateB0502SupplyChainGraph(pkg, acc);

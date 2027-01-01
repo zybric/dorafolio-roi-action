@@ -19,6 +19,11 @@ const CBI_ZIP_STEM_PATTERN =
 const UNDERSCORE_SCOPE_TYPO_PATTERN =
   /^[A-Z0-9]{18}[0-9]{2}_(?:IND|CON)(?:_|$)/iu;
 
+const SUB_SCOPE_ZIP_STEM_PATTERN = /^[A-Z0-9]{18}[0-9]{2}\.SUB(?:_|$)/iu;
+
+const EBA_SUB_PREFIX_PATTERN =
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.SUB_(?<country>[A-Z]{2})$/iu;
+
 const TIMESTAMP_17_PATTERN =
   /^(?<year>\d{4})(?<month>\d{2})(?<day>\d{2})(?<hour>\d{2})(?<minute>\d{2})(?<second>\d{2})(?<ms>\d{3})$/u;
 
@@ -37,7 +42,9 @@ const EBA_PREFIX_PATTERN =
 const EBA_SUFFIX_PATTERN =
   /^(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
 
-const DEFAULT_ZIP_NAMING_GUIDANCE = `Rename the outer .zip and its single matching inner root directory to "${EBA_ZIP_TEMPLATE_LABEL}" (using dot .IND or .CON, never _IND, and refreshing the 17-digit UTC millisecond timestamp on same-day resubmissions), or use the Ireland CBI format "${CBI_ZIP_TEMPLATE_LABEL}".`;
+const DEFAULT_ZIP_NAMING_GUIDANCE = `Rename the outer .zip and its single matching inner root directory to "${EBA_ZIP_TEMPLATE_LABEL}" (using dot .IND or .CON, never _IND or .SUB, and refreshing the 17-digit UTC millisecond timestamp on same-day resubmissions), or use the Ireland CBI format "${CBI_ZIP_TEMPLATE_LABEL}".`;
+
+const SUB_SCOPE_ZIP_NAMING_GUIDANCE = `Replace the unsupported ".SUB" scope suffix with ".CON" in the outer .zip filename, its matching inner root directory, and reports/parameters.csv entityID ("rs:<20-CHAR-LEI>.CON"). EBA DORA 4.0 Filing Rules only accept ".IND" or ".CON" (sub-consolidated reporting under DORA Art. 28(3) must use ".CON").`;
 
 export const extractArchiveBaseStem = (archiveName) => {
   const raw = String(archiveName ?? "").trim();
@@ -133,10 +140,18 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
   }
 
   const issues = [];
+  const hasUnderscoreTypo = UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem);
+  const hasSubScopeTypo = SUB_SCOPE_ZIP_STEM_PATTERN.test(stem);
 
-  if (UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem)) {
+  if (hasUnderscoreTypo) {
     issues.push(
       'uses an underscore ("_IND"/"_CON") instead of the mandatory dot separator (".IND"/".CON") after the 20-character LEI'
+    );
+  }
+
+  if (hasSubScopeTypo) {
+    issues.push(
+      'uses unsupported ".SUB" scope suffix — EBA DORA 4.0 Filing Rules only accept ".IND" (individual) or ".CON" (consolidated); sub-consolidated reporting under DORA Art. 28(3) must use ".CON" instead of ".SUB"'
     );
   }
 
@@ -156,8 +171,10 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
 
   const { prefix, suffix } = doraSegmentMatch.groups;
 
-  if (!UNDERSCORE_SCOPE_TYPO_PATTERN.test(stem)) {
-    const prefixMatch = prefix?.match(EBA_PREFIX_PATTERN);
+  if (!hasUnderscoreTypo) {
+    const prefixMatch = prefix?.match(
+      hasSubScopeTypo ? EBA_SUB_PREFIX_PATTERN : EBA_PREFIX_PATTERN
+    );
 
     if (!prefixMatch?.groups) {
       issues.push(
@@ -297,7 +314,9 @@ export const validateNcaZipFileName = (archiveName) => {
   }
 
   return {
-    guidance: DEFAULT_ZIP_NAMING_GUIDANCE,
+    guidance: SUB_SCOPE_ZIP_STEM_PATTERN.test(stem)
+      ? SUB_SCOPE_ZIP_NAMING_GUIDANCE
+      : DEFAULT_ZIP_NAMING_GUIDANCE,
     message: diagnoseInvalidEbaZipStem(displayName, stem),
     stem,
     valid: false,
