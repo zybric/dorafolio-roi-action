@@ -435,7 +435,7 @@ export const readZipEntries = (
 
   if (buffer.byteLength < 22) {
     throw new Error(
-      "Invalid ZIP archive: file is too small to contain an EOCD header."
+      `Invalid ZIP archive: file is too small (${buffer.byteLength} bytes; minimum 22 bytes required) to contain an EOCD header. Provide a valid .zip DORA RoI package containing META-INF/reportPackage.json and reports/.`
     );
   }
 
@@ -443,7 +443,7 @@ export const readZipEntries = (
 
   if (eocdOffset === -1) {
     throw new Error(
-      "Invalid ZIP archive: End of Central Directory (EOCD) record not found."
+      "Invalid ZIP archive: End of Central Directory (EOCD) record (PK\\x05\\x06) not found. Ensure the target is a standard uncorrupted .zip archive."
     );
   }
 

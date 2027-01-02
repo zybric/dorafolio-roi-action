@@ -61,6 +61,41 @@ export const computeIso7064Mod97 = (lei) => {
 
 export const isValidLeiChecksum = (raw) => computeIso7064Mod97(raw) === 1;
 
+export const describeLeiFailureReason = (raw) => {
+  const str = String(raw ?? "");
+  const trimmed = str.trim();
+
+  if (trimmed.length === 0) {
+    return "value is blank";
+  }
+
+  if (str !== trimmed) {
+    return "contains forbidden leading or trailing whitespace";
+  }
+
+  if (trimmed.length !== 20) {
+    return `length is ${trimmed.length} character(s) instead of exactly 20`;
+  }
+
+  if (/[a-z]/u.test(trimmed)) {
+    return "contains lowercase characters (LEIs must be uppercase A–Z and digits 0–9)";
+  }
+
+  if (!LEI_FORMAT_PATTERN.test(trimmed)) {
+    return "does not match ISO 17442 format ^[A-Z0-9]{18}[0-9]{2}$ (18 uppercase alphanumeric characters + 2 numeric check digits)";
+  }
+
+  if (!hasValidLeiCheckDigitRange(trimmed)) {
+    return `trailing check digits "${trimmed.slice(18, 20)}" are outside the valid ISO 7064 range 02–98`;
+  }
+
+  if (computeIso7064Mod97(trimmed) !== 1) {
+    return "failed ISO 7064 Mod-97-10 check-digit verification";
+  }
+
+  return "failed ISO 17442 LEI validation";
+};
+
 const FICTIONAL_SAMPLE_LEI_PREFIX = "999900";
 
 export const isFictionalSampleLei = (raw) => {

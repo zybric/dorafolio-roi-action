@@ -789,6 +789,7 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected: trimmed,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "outer_whitespace",
       guidance: `Remove leading or trailing whitespace from ${spec.template}.${spec.column} so it equals exact "${trimmed}" with zero padding spaces.`,
@@ -822,6 +823,9 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected:
+        suggested ??
+        `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "bare_unprefixed",
       guidance: suggested
@@ -829,7 +833,7 @@ const evaluateClosedDomainEnumCell = ({
         : `Replace unprefixed value '${preview}' in ${spec.template}.${spec.column} with a valid closed-domain code prefixed with ${expectedPrefixList} (for example ${spec.example}).`,
       message: suggested
         ? `[enumie: InvalidFactValue] The bare unprefixed value '${preview}' in ${location} is missing its required EBA domain prefix ${expectedPrefixList}; expected '${suggested}' (${spec.domainSummary}).`
-        : `[enumie: InvalidFactValue] The unprefixed value '${preview}' in ${location} is missing its required EBA domain prefix ${expectedPrefixList} (${spec.domainSummary}).`,
+        : `[enumie: InvalidFactValue] The unprefixed value '${preview}' in ${location} is missing its required EBA domain prefix ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: null,
@@ -842,10 +846,11 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected: `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "malformed_prefix",
       guidance: `Add the required case-sensitive EBA domain prefix ${expectedPrefixList} before ":" in ${spec.template}.${spec.column} (for example ${spec.example}).`,
-      message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} has an empty prefix before ':'; expected ${expectedPrefixList} for ${spec.domainSummary}.`,
+      message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} has an empty prefix before ':'; expected ${expectedPrefixList} for ${spec.domainSummary} (e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: "",
@@ -882,6 +887,7 @@ const evaluateClosedDomainEnumCell = ({
         return {
           column: spec.column,
           dataRowNumber,
+          expected: canonical,
           expectedPrefixes: spec.allowedPrefixes,
           failureKind: "whitespace_around_colon",
           guidance: `Remove whitespace around ":" in ${spec.template}.${spec.column} and report exact "${canonical}" with zero spaces after the EBA domain colon.`,
@@ -897,10 +903,11 @@ const evaluateClosedDomainEnumCell = ({
       return {
         column: spec.column,
         dataRowNumber,
+        expected: `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
         expectedPrefixes: spec.allowedPrefixes,
         failureKind: "whitespace_around_colon",
         guidance: `Remove whitespace around ":" and replace invalid member '${sanitizeEnumValuePreview(compactMember)}' in ${spec.template}.${spec.column} with a valid ${spec.domainSummary} code (for example ${spec.example}).`,
-        message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and invalid domain member '${sanitizeEnumValuePreview(compactMember)}' for expected ${expectedPrefixList} (${spec.domainSummary}).`,
+        message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and invalid domain member '${sanitizeEnumValuePreview(compactMember)}' for expected ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}).`,
         rowNumber,
         sanitizedPreview: preview,
         suppliedPrefix: compactPrefix,
@@ -914,14 +921,15 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected: `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "whitespace_around_colon",
       guidance: isOtherEba
         ? `Remove whitespace around ":" and fix the swapped/wrong EBA domain prefix in ${spec.template}.${spec.column}: supplied '${compactPrefix}:' (${cdeDescribeSuppliedDomain(compactPrefix)}), expected ${expectedPrefixList} (for example ${spec.example}).`
         : `Remove whitespace around ":" and use a valid closed-domain code with prefix ${expectedPrefixList} in ${spec.template}.${spec.column} (for example ${spec.example}).`,
       message: isOtherEba
-        ? `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and wrong domain prefix '${compactPrefix}:' where ${expectedPrefixList} is expected (${spec.domainSummary}).`
-        : `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and invalid prefix '${sanitizeEnumValuePreview(compactPrefix)}:'; expected ${expectedPrefixList} (${spec.domainSummary}).`,
+        ? `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and wrong domain prefix '${compactPrefix}:' where ${expectedPrefixList} is expected (${spec.domainSummary}, e.g. ${spec.example}).`
+        : `[enumie: InvalidFactValue] The value '${preview}' in ${location} contains forbidden whitespace around ':' and invalid prefix '${sanitizeEnumValuePreview(compactPrefix)}:'; expected ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: compactPrefix,
@@ -935,10 +943,11 @@ const evaluateClosedDomainEnumCell = ({
       return {
         column: spec.column,
         dataRowNumber,
+        expected: `${rawPrefix}:<member> — ${spec.domainSummary} (e.g. ${spec.example})`,
         expectedPrefixes: spec.allowedPrefixes,
         failureKind: "empty_member",
         guidance: `Populate a valid domain member after "${rawPrefix}:" in ${spec.template}.${spec.column} (for example ${spec.example}), or leave the cell blank if optional.`,
-        message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} is missing a domain member after '${rawPrefix}:'; expected a valid ${spec.domainSummary} code.`,
+        message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} is missing a domain member after '${rawPrefix}:'; expected a valid ${spec.domainSummary} code (e.g. ${spec.example}).`,
         rowNumber,
         sanitizedPreview: preview,
         suppliedPrefix: rawPrefix,
@@ -959,6 +968,7 @@ const evaluateClosedDomainEnumCell = ({
       return {
         column: spec.column,
         dataRowNumber,
+        expected: canonical,
         expectedPrefixes: spec.allowedPrefixes,
         failureKind: "wrong_member_casing",
         guidance: `Fix member casing in ${spec.template}.${spec.column} to exact case-sensitive "${canonical}".`,
@@ -974,10 +984,11 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected: `${rawPrefix}:<member> — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "unknown_member",
       guidance: `Replace '${preview}' in ${spec.template}.${spec.column} with a valid closed-domain member of ${spec.domainSummary} (for example ${spec.example}).`,
-      message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} is not a valid closed-domain member under '${rawPrefix}:' (expected ${spec.domainSummary}).`,
+      message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} is not a valid closed-domain member under '${rawPrefix}:' (expected ${spec.domainSummary}, e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: rawPrefix,
@@ -1005,6 +1016,9 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected:
+        canonical ??
+        `${matchedCaseInsensitivePrefix}:<member> — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "wrong_prefix_casing",
       guidance: canonical
@@ -1012,7 +1026,7 @@ const evaluateClosedDomainEnumCell = ({
         : `Fix the case-sensitive EBA prefix in ${spec.template}.${spec.column} from "${rawPrefix}:" to "${matchedCaseInsensitivePrefix}:" and provide a valid ${spec.domainSummary} member (for example ${spec.example}).`,
       message: canonical
         ? `[enumie: InvalidFactValue] The value '${preview}' in ${location} uses wrong-case prefix '${rawPrefix}:'; EBA DPM 4.0 requires exact case-sensitive '${matchedCaseInsensitivePrefix}:' (expected '${canonical}').`
-        : `[enumie: InvalidFactValue] The value '${preview}' in ${location} uses wrong-case prefix '${rawPrefix}:' (expected exact '${matchedCaseInsensitivePrefix}:') and invalid member '${sanitizeEnumValuePreview(rawMember)}' (${spec.domainSummary}).`,
+        : `[enumie: InvalidFactValue] The value '${preview}' in ${location} uses wrong-case prefix '${rawPrefix}:' (expected exact '${matchedCaseInsensitivePrefix}:') and invalid member '${sanitizeEnumValuePreview(rawMember)}' (${spec.domainSummary}, e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: rawPrefix,
@@ -1025,10 +1039,11 @@ const evaluateClosedDomainEnumCell = ({
     return {
       column: spec.column,
       dataRowNumber,
+      expected: `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
       expectedPrefixes: spec.allowedPrefixes,
       failureKind: "wrong_domain_prefix",
       guidance: `Check for swapped columns in ${spec.template}: ${spec.column} expects ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}), not '${rawPrefix}:' (${cdeDescribeSuppliedDomain(rawPrefix)}).`,
-      message: `[enumie: InvalidFactValue] Swapped column or wrong EBA domain prefix in ${location}: value '${preview}' uses prefix '${rawPrefix}:' (${cdeDescribeSuppliedDomain(rawPrefix)}), but ${spec.template}.${spec.column} requires ${expectedPrefixList} (${spec.domainSummary}).`,
+      message: `[enumie: InvalidFactValue] Swapped column or wrong EBA domain prefix in ${location}: value '${preview}' uses prefix '${rawPrefix}:' (${cdeDescribeSuppliedDomain(rawPrefix)}), but ${spec.template}.${spec.column} requires ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}).`,
       rowNumber,
       sanitizedPreview: preview,
       suppliedPrefix: rawPrefix,
@@ -1040,10 +1055,11 @@ const evaluateClosedDomainEnumCell = ({
   return {
     column: spec.column,
     dataRowNumber,
+    expected: `${expectedPrefixList} — ${spec.domainSummary} (e.g. ${spec.example})`,
     expectedPrefixes: spec.allowedPrefixes,
     failureKind: "malformed_prefix",
     guidance: `Replace '${preview}' in ${spec.template}.${spec.column} with a valid closed-domain code using exact prefix ${expectedPrefixList} (for example ${spec.example}).`,
-    message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} uses unrecognized prefix '${sanitizeEnumValuePreview(rawPrefix)}:'; expected ${expectedPrefixList} (${spec.domainSummary}).`,
+    message: `[enumie: InvalidFactValue] The value '${preview}' in ${location} uses unrecognized prefix '${sanitizeEnumValuePreview(rawPrefix)}:'; expected ${expectedPrefixList} (${spec.domainSummary}, e.g. ${spec.example}).`,
     rowNumber,
     sanitizedPreview: preview,
     suppliedPrefix: rawPrefix,

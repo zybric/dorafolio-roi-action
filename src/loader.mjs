@@ -164,7 +164,14 @@ const inspectReportJson = (text) => {
     typeof docType !== "string" ||
     docType !== LOADER_VALID_REPORT_JSON_DOCUMENT_TYPE
   ) {
-    issues.push({ kind: "invalid_document_type" });
+    const valuePreview =
+      docType === undefined
+        ? "(missing)"
+        : sanitizeLoaderDisplay(
+            typeof docType === "string" ? docType : JSON.stringify(docType),
+            160
+          );
+    issues.push({ kind: "invalid_document_type", value: valuePreview });
   }
 
   const extendsValue = Object.hasOwn(docInfo, "extends")

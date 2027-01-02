@@ -95,6 +95,9 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
       stripDiagnosticControlChars(diag.column ?? ""),
       128
     );
+    const safeExpected = diag.expected
+      ? truncateReportText(stripDiagnosticControlChars(diag.expected), 256)
+      : "";
     const ruleId = `EBA-DORA/${safeRuleCode.replaceAll(/\s+/gu, "-")}`;
     const level = sarifLevelForSeverity(diag.severity);
 
@@ -137,6 +140,11 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
         ? diag.rowNumber
         : 1;
 
+    const resultProperties = {
+      ...(safeColumn ? { column: safeColumn } : {}),
+      ...(safeExpected ? { expected: safeExpected } : {}),
+    };
+
     results.push({
       level,
       locations: [
@@ -156,6 +164,9 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
       partialFingerprints: {
         primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${safeColumn}`,
       },
+      ...(Object.keys(resultProperties).length > 0
+        ? { properties: resultProperties }
+        : {}),
       ruleId,
     });
   }

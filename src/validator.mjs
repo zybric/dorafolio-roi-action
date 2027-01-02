@@ -16,6 +16,7 @@ import {
   PRIMARY_KEY_COLUMNS,
 } from "./constants.mjs";
 import {
+  describeLeiFailureReason,
   evaluateGleifDrift,
   isFictionalSampleLei,
   isValidLeiChecksum,
@@ -400,9 +401,120 @@ const ACTION_MAX_DIAGNOSTIC_TEXT_LENGTH = 1024;
 const ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH = 128;
 const ACTION_MAX_DIAGNOSTIC_RULE_CODE_LENGTH = 64;
 const ACTION_MAX_DIAGNOSTIC_FILEPATH_LENGTH = 256;
+const ACTION_MAX_DIAGNOSTIC_EXPECTED_LENGTH = 256;
 
 const truncateActionDiagnosticField = (raw, maxLength) =>
   truncateWellFormed(stripDiagnosticControlChars(raw), maxLength);
+
+const ACTION_LEI_EXPECTED_FORMAT =
+  "20-char uppercase ISO 17442 LEI (^[A-Z0-9]{18}[0-9]{2}$, Mod-97-10 check digits 02–98, e.g. 5493001KJTIIGC8Y1R12)";
+
+const ACTION_EUID_EXPECTED_FORMAT =
+  "EEA BRIS EUID (<EEA-CC><Register>.<Number>, e.g. DEK1101R.HRB123456) or 20-char ISO 17442 LEI";
+
+const ACTION_DEFAULT_EXPECTED_BY_RULE_CODE = {
+  "B_01.02-ASSETS":
+    'Plain non-negative decimal (e.g. 1387000000000 or 1250000.00) with "." separator',
+  "B_02.01-C0030":
+    "Existing overarching contract reference (c0020 = eba_CO:x2) in B_02.01.c0010",
+  "B_02.02-C0150": "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
+  "B_02.02-C0160": "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
+  "B_05.01-PROVIDER-ID":
+    "20-char ISO 17442 LEI (e.g. 5493001KJTIIGC8Y1R12) or EEA BRIS EUID (e.g. DEK1101R.HRB123456)",
+  "B_05.02-CYCLE":
+    "Acyclic subcontracting supply chain (DAG) rooted at Rank 1 in B_05.02",
+  "B_05.02-DUP-EDGE":
+    "Single unambiguous row per (contract, ICT service, provider, recipient) edge",
+  "B_05.02-RANK": "Contiguous positive integers starting at 1 (1, 2, 3, ...)",
+  "B_06.01-FUNCTIONS":
+    "At least one function row in B_06.01 with matching entity LEI in c0040",
+  "B_99.01-CLOSED-TABLE":
+    "0 data rows (header-only) or at most 1 data row in reports/b_99.01.csv",
+  "BAF-705-LEI-DRIFT":
+    "Matching 20-char ISO 17442 LEI registered in B_01.01/B_01.02.c0010 or B_05.01.c0010",
+  "DQ-PLACEHOLDER":
+    "Verified entity or ICT provider value (no DUMMY, N/A, TBD, or TEST placeholders)",
+  "EBA-2.16.1":
+    "One unique ISO 4217 currency per primary key (no conflicting units)",
+  "EBA-2.18":
+    'decimalsMonetary >= -4 or "#none"; decimalsInteger = 0 or "#none"',
+  "EBA-2.19":
+    'Blank cell ("") for inapplicable values (never "#nil" or "#empty")',
+  "EBA-QAMI-FACT": 'Exact lowercase boolean "true"',
+  "EBA-V510-ATTACHMENTS":
+    "Flat files (.pdf, .xlsx, .csv, or unencrypted flat .zip) directly inside attachments/",
+  "EBA-V56-DECIMALS-SUFFIX":
+    "Plain numeric value without inline d-N/dN/dINF suffix",
+  "EBA-V56-EMPTY-HEADER":
+    "Non-empty EBA DPM 4.0 column codes on row 1 with no trailing commas",
+  "EBA.3.11":
+    "Trimmed cell value with zero leading or trailing space characters",
+  "Error 103":
+    "Valid xBRL-CSV ZIP layout with META-INF/reportPackage.json, reports/report.json, reports/parameters.csv, reports/FilingIndicators.csv, and reports/b_*.csv",
+  "Error 305":
+    "Valid EBA DPM 4.0 prefixed closed-domain code (e.g. eba_GA:DE, eba_CU:EUR, eba_CT:x12)",
+  "Error 306": "Valid UTF-8 encoding without invalid byte sequences or U+FFFD",
+  "Error 320": "Valid ISO 8601 calendar date YYYY-MM-DD (e.g. 2026-12-31)",
+  "Error 330":
+    "Valid ISO 8601 calendar date YYYY-MM-DD (e.g. 2026-12-31; or 9999-12-31 sentinel)",
+  "Error 331": "Whole non-negative integer (digits only, e.g. 0, 30, 90)",
+  "Error 503":
+    "Single reporting entity matching the scope declared in reports/parameters.csv",
+  "Error 702":
+    'Exact 2-column header "templateID,reported" and 2 columns per row',
+  "Error 703": "Unique templateID per row in reports/FilingIndicators.csv",
+  "Error 704": 'Exact lowercase English "true" in reports/FilingIndicators.csv',
+  "Error 714":
+    "Valid parameters.csv entries (entityID = rs:<LEI>.IND|.CON, refPeriod = YYYY-MM-DD, baseCurrency = iso4217:<ISO3>)",
+  "Error 720":
+    "<20-CHAR-LEI>.<IND|CON>_<CC>_DORA010100_DORA_<YYYY-MM-DD>_<YYYYMMDDHHMMSSmmm>.zip",
+  "Error 723":
+    'Exact lowercase 2-column header "name,value" on line 1 (UTF-8, no BOM)',
+  "Error 724":
+    "At least 1 integratable data row across reports/b_01.01.csv–b_99.01.csv",
+  "Error 801":
+    "Exact official EBA DPM 4.0 CSV column header codes (c0010, c0020, ...) on row 1",
+  "Error 805": "Non-empty primary key column values",
+  "Error 807": "Matching standalone master row in B_05.01.c0010",
+  "Error 808":
+    "All 15 templates (B_01.01–B_99.01) declared reported=true with matching CSV files",
+  "Error 809":
+    'Plain decimal number with "." separator (no currency symbols or thousands commas) and uniform CSV column count',
+  "GLEIF-LOOKUP-UNAVAILABLE":
+    "Active GLEIF API verification for every non-sample 20-char ISO 17442 LEI",
+  "GLEIF-RENEWAL-30D":
+    "Active GLEIF LEI registration with renewal date more than 30 days away",
+  ICTO004: "Compressed .zip archive <= 20 MB for CSSF eDesk",
+  "ISO-8601-DATE":
+    "ISO 8601 date YYYY-MM-DD (e.g. 2026-12-31; or 9999-12-31 for open-ended dates)",
+  R805: "Unique primary/composite key per row",
+  R807: "Value must reference an existing parent key in the target master table",
+  VR_12: ACTION_LEI_EXPECTED_FORMAT,
+  VR_16: "eba_GA:<ISO2> matching official GLEIF legal jurisdiction",
+  VR_2: ACTION_LEI_EXPECTED_FORMAT,
+  VR_23: ACTION_LEI_EXPECTED_FORMAT,
+  VR_71: ACTION_LEI_EXPECTED_FORMAT,
+  VR_72: ACTION_EUID_EXPECTED_FORMAT,
+  VR_77: ACTION_LEI_EXPECTED_FORMAT,
+  VR_78: "EEA BRIS EUID (<EEA-CC><Register>.<Number>, e.g. DEK1101R.HRB123456)",
+  "enumie:InvalidFactValue":
+    "Valid EBA DPM 4.0 prefixed closed-domain member (e.g. eba_GA:DE, eba_CU:EUR, eba_CT:x12)",
+  v22913_s: "Plain non-negative decimal >= 0 (e.g. 1387000000000)",
+  v23716_s: "Plain non-negative decimal >= 0 (e.g. 420000 or 1250.50)",
+  v8803_m: "eba_CU:<ISO3> (e.g. eba_CU:EUR)",
+  v8825_m: "eba_ZZ:x963 | eba_ZZ:x964 | eba_ZZ:x965",
+  v8826_m: ACTION_LEI_EXPECTED_FORMAT,
+  v8872_m: "Non-empty official legal name of the reporting financial entity",
+  v8890_m: ACTION_LEI_EXPECTED_FORMAT,
+  v8891_m: ACTION_LEI_EXPECTED_FORMAT,
+  v8892_m: ACTION_LEI_EXPECTED_FORMAT,
+  "xbrlce:duplicateParameter":
+    "Each parameter declared at most once in reports/parameters.csv",
+  "xbrlce:invalidDecimalsValue":
+    'Canonical integer (e.g. 0, -3, -4) or exact literal "#none"',
+  "xbrlce:unreferencedParameter":
+    "Only entityID, refPeriod, baseCurrency, decimalsInteger, decimalsMonetary, and optional baseLanguage",
+};
 
 const pushDiag = (acc, item) => {
   const safeRuleCode = truncateActionDiagnosticField(
@@ -413,9 +525,22 @@ const pushDiag = (acc, item) => {
     item.template,
     ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH
   );
+
   const severity = EBA_DEACTIVATED_MARCH_2025_RULE_SET.has(safeRuleCode)
     ? "info"
     : item.severity;
+  const rawExpected =
+    item.expected ??
+    (Object.hasOwn(ACTION_DEFAULT_EXPECTED_BY_RULE_CODE, safeRuleCode)
+      ? ACTION_DEFAULT_EXPECTED_BY_RULE_CODE[safeRuleCode]
+      : undefined);
+  const safeExpected =
+    rawExpected && String(rawExpected).trim().length > 0
+      ? truncateActionDiagnosticField(
+          rawExpected,
+          ACTION_MAX_DIAGNOSTIC_EXPECTED_LENGTH
+        )
+      : undefined;
 
   acc.diagnostics.push({
     column:
@@ -425,6 +550,7 @@ const pushDiag = (acc, item) => {
             item.column,
             ACTION_MAX_DIAGNOSTIC_LABEL_LENGTH
           ),
+    ...(safeExpected ? { expected: safeExpected } : {}),
     filePath:
       item.filePath == null
         ? null
@@ -540,17 +666,59 @@ const describeInvalidActionEntityId = (entityId) => {
 };
 
 const buildActionReportJsonIssueDiag = (issue, filePath) => {
+  const expectedReportJson = `{"documentInfo":{"documentType":"https://xbrl.org/2021/xbrl-csv","extends":["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]}}`;
+
   switch (issue.kind) {
-    case "invalid_json":
-    case "invalid_structure":
-    case "invalid_document_info":
-    case "invalid_document_type": {
+    case "invalid_json": {
       return {
         column: "reports/report.json",
+        expected: expectedReportJson,
         filePath,
-        guidance: `Include a valid reports/report.json descriptor with documentInfo.documentType set to "https://xbrl.org/2021/xbrl-csv" and documentInfo.extends set to ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
+        guidance: `Re-save reports/report.json as valid UTF-8 JSON (no BOM or trailing commas) declaring documentInfo.documentType ("https://xbrl.org/2021/xbrl-csv") and documentInfo.extends (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]).`,
+        message: `reports/report.json is not valid JSON (EBA Error 103); expected a UTF-8 JSON object with documentInfo.documentType="https://xbrl.org/2021/xbrl-csv" and documentInfo.extends=["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
+        ruleCode: "Error 103",
+        severity: "blocking",
+        template: "Package Root",
+      };
+    }
+    case "invalid_structure": {
+      return {
+        column: "reports/report.json",
+        expected: expectedReportJson,
+        filePath,
+        guidance: `Wrap reports/report.json in a top-level JSON object containing documentInfo.documentType ("https://xbrl.org/2021/xbrl-csv") and documentInfo.extends (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]).`,
         message:
-          "reports/report.json is invalid JSON or lacks a valid xBRL-CSV documentInfo.documentType declaration.",
+          'reports/report.json root value must be a JSON object (EBA Error 103), not an array or primitive; expected {"documentInfo":{"documentType":"https://xbrl.org/2021/xbrl-csv","extends":[...]}}.',
+        ruleCode: "Error 103",
+        severity: "blocking",
+        template: "Package Root",
+      };
+    }
+    case "invalid_document_info": {
+      return {
+        column: "reports/report.json",
+        expected: expectedReportJson,
+        filePath,
+        guidance: `Add the required "documentInfo" object to reports/report.json with documentType ("https://xbrl.org/2021/xbrl-csv") and extends (["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]).`,
+        message:
+          'reports/report.json is missing the required "documentInfo" object (EBA Error 103); expected documentInfo.documentType="https://xbrl.org/2021/xbrl-csv" and documentInfo.extends.',
+        ruleCode: "Error 103",
+        severity: "blocking",
+        template: "Package Root",
+      };
+    }
+    case "invalid_document_type": {
+      const safeDocType = JSON.stringify(
+        sanitizeActionDiagnosticToken(issue.value ?? "", 160)
+      );
+
+      return {
+        column: "reports/report.json",
+        expected:
+          'documentInfo.documentType = "https://xbrl.org/2021/xbrl-csv"',
+        filePath,
+        guidance: `Set documentInfo.documentType in reports/report.json strictly to "https://xbrl.org/2021/xbrl-csv" and documentInfo.extends to ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
+        message: `reports/report.json has invalid documentInfo.documentType (${safeDocType}) (EBA Error 103); expected exact "https://xbrl.org/2021/xbrl-csv".`,
         ruleCode: "Error 103",
         severity: "blocking",
         template: "Package Root",
@@ -858,12 +1026,14 @@ const validatePackageStructure = (pkg, acc) => {
     has103Error = true;
     pushDiag(acc, {
       column: "META-INF/reportPackage.json",
+      expected:
+        '{"documentInfo":{"documentType":"https://xbrl.org/report-package/2023"}}',
       filePath: manifest.reportPackageJsonPath ?? "META-INF/reportPackage.json",
       guidance:
         'Include a valid META-INF/reportPackage.json manifest with documentInfo.documentType set to "https://xbrl.org/report-package/2023".',
       message: manifest.hasReportPackageJson
-        ? "META-INF/reportPackage.json is malformed or missing a valid XBRL Report Package 1.0 documentType URI."
-        : "Missing required META-INF/reportPackage.json manifest inside the report package.",
+        ? 'META-INF/reportPackage.json is malformed or missing expected documentInfo.documentType "https://xbrl.org/report-package/2023" (EBA Error 103).'
+        : 'Missing required META-INF/reportPackage.json manifest inside the report package (expected documentInfo.documentType "https://xbrl.org/report-package/2023", EBA Error 103).',
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -874,10 +1044,10 @@ const validatePackageStructure = (pkg, acc) => {
     has103Error = true;
     pushDiag(acc, {
       column: "reports/report.json",
+      expected: `{"documentInfo":{"documentType":"https://xbrl.org/2021/xbrl-csv","extends":["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"]}}`,
       filePath: manifest.reportJsonPath ?? "reports/report.json",
       guidance: `Include a valid reports/report.json descriptor with documentInfo.documentType set to "https://xbrl.org/2021/xbrl-csv" and documentInfo.extends set to ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"].`,
-      message:
-        "Missing required reports/report.json taxonomy descriptor inside reports/.",
+      message: `Missing required reports/report.json taxonomy descriptor inside reports/ (expected documentType "https://xbrl.org/2021/xbrl-csv" and extends ["${OFFICIAL_EBA_DORA_4_0_EXTENDS_URI}"], EBA Error 103).`,
       ruleCode: "Error 103",
       severity: "blocking",
       template: "Package Root",
@@ -1477,10 +1647,11 @@ const validateFilingIndicators = (pkg, acc) => {
       has808Error = true;
       pushDiag(acc, {
         column: "templateID",
+        expected: "Uppercase EBA template code B_01.01 through B_99.01",
         filePath,
         guidance:
-          "Use exact uppercase ITS (EU) 2024/2956 template codes from B_01.01 through B_99.01.",
-        message: `Unrecognized templateID "${safeRawId}" in FilingIndicators.csv.`,
+          "Use exact uppercase ITS (EU) 2024/2956 template codes from B_01.01 through B_99.01 (e.g. B_01.01, B_02.01, B_05.01).",
+        message: `Unrecognized templateID "${safeRawId}" in FilingIndicators.csv. Row ${row.rowNumber} violates EBA Error 808; expected exact uppercase EBA template code B_01.01 through B_99.01.`,
         rowNumber: row.rowNumber,
         ruleCode: "Error 808",
         severity: "blocking",
@@ -1683,12 +1854,15 @@ const validateParameters = (pkg, acc) => {
 
     if (!isValidLeiChecksum(leiPart)) {
       has714Error = true;
+      const leiReason = describeLeiFailureReason(leiPart);
       pushDiag(acc, {
         column: "entityID",
+        expected:
+          "rs:<20-CHAR-LEI>.IND or rs:<20-CHAR-LEI>.CON (e.g. rs:5493001KJTIIGC8Y1R12.IND)",
         filePath,
         guidance:
-          "Verify the 20-character LEI embedded in parameters.csv entityID against ISO 17442 Mod-97-10 check digits.",
-        message: `LEI "${leiPart}" in parameters.csv entityID fails ISO 17442 Mod-97-10 checksum verification.`,
+          "Replace the LEI embedded in reports/parameters.csv entityID with a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits 02–98 (e.g. rs:5493001KJTIIGC8Y1R12.IND).",
+        message: `LEI "${leiPart}" in parameters.csv entityID fails ISO 17442 Mod-97-10 checksum verification (${leiReason}; expected ^[A-Z0-9]{18}[0-9]{2}$, e.g. 5493001KJTIIGC8Y1R12).`,
         rowNumber: rows.entityID ?? null,
         ruleCode: "VR_2",
         severity: "blocking",
@@ -1779,11 +1953,12 @@ const validateParameters = (pkg, acc) => {
     const safeBaseCurrency = sanitizeActionDiagnosticToken(rawBaseCurrency, 96);
     pushDiag(acc, {
       column: "baseCurrency",
+      expected: "iso4217:<ISO3> (e.g. iso4217:EUR, iso4217:USD)",
       filePath,
       guidance: `Set baseCurrency in reports/parameters.csv using the exact "iso4217:" prefix and ISO 4217 code without surrounding whitespace (e.g. "${suggested}").`,
       message: rawBaseCurrency
         ? `Invalid baseCurrency "${safeBaseCurrency}" in parameters.csv; expected exact "iso4217:<ISO-4217>" (e.g. "iso4217:EUR").`
-        : "Missing required baseCurrency parameter in parameters.csv.",
+        : 'Missing required baseCurrency parameter in parameters.csv (expected exact "iso4217:<ISO3>", e.g. "iso4217:EUR", EBA Error 714).',
       rowNumber: rows.baseCurrency ?? null,
       ruleCode: "Error 714",
       severity: "blocking",
@@ -2029,11 +2204,16 @@ const validateCountryEnumCell = ({
   if (!ISO_COUNTRY_CODES.has(code)) {
     pushDiag(acc, {
       column,
+      expected: allowNotApplicableCode
+        ? "eba_GA:<ISO2> (e.g. eba_GA:DE) or eba_GA:qx2007"
+        : "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
       filePath,
       guidance: allowNotApplicableCode
         ? `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE) or "eba_GA:qx2007" (Not applicable).`
         : `Use a valid uppercase 2-letter ISO 3166-1 alpha-2 country code prefixed with "eba_GA:" (e.g. eba_GA:DE, eba_GA:LU, eba_GA:IE).`,
-      message: `Invalid ISO 3166-1 alpha-2 country code "${safeRaw}" in ${template}.${column}.`,
+      message: allowNotApplicableCode
+        ? `Invalid ISO 3166-1 alpha-2 country code "${safeRaw}" in ${template}.${column} (row ${rowNumber}); expected eba_GA:<ISO2> (e.g. eba_GA:DE) or eba_GA:qx2007.`
+        : `Invalid ISO 3166-1 alpha-2 country code "${safeRaw}" in ${template}.${column} (row ${rowNumber}); expected eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU).`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -2082,9 +2262,10 @@ const validateCurrencyEnumCell = ({
   if (!ISO_CURRENCY_CODES.has(code)) {
     pushDiag(acc, {
       column,
+      expected: "eba_CU:<ISO3> (e.g. eba_CU:EUR, eba_CU:USD)",
       filePath,
       guidance: `Use a valid uppercase 3-letter ISO 4217 currency code prefixed with "eba_CU:" (e.g. eba_CU:EUR, eba_CU:USD).`,
-      message: `Invalid ISO 4217 currency code "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column}.`,
+      message: `Invalid ISO 4217 currency code "${sanitizeActionDiagnosticToken(raw, 96)}" in ${template}.${column} (row ${rowNumber}); expected eba_CU:<ISO3> (e.g. eba_CU:EUR, eba_CU:USD).`,
       rowNumber,
       ruleCode: "Error 305",
       severity: "blocking",
@@ -3224,9 +3405,10 @@ const validateForeignKeys = (pkg, acc) => {
         const safeRefValue = sanitizeActionDiagnosticToken(refValue, 96);
         pushDiag(acc, {
           column: targetColumn,
+          expected: `Existing key in ${check.parentTemplate}.c0010`,
           filePath: childTable.filePath,
-          guidance: `Register "${safeRefValue}" in ${check.parentTemplate} or fix the ${check.label} reference in ${check.childTemplate} row ${row.rowNumber}.`,
-          message: `Orphan foreign key: ${check.label} "${safeRefValue}" in ${check.childTemplate}.${targetColumn} does not exist in ${check.parentTemplate}.`,
+          guidance: `Register "${safeRefValue}" in ${check.parentTemplate}.c0010 (reports/${check.parentTemplate.toLowerCase()}.csv) or fix the ${check.label} reference in ${check.childTemplate}.${targetColumn} row ${row.rowNumber}.`,
+          message: `Orphan foreign key: ${check.label} "${safeRefValue}" in ${check.childTemplate}.${targetColumn} (row ${row.rowNumber}) does not exist in ${check.parentTemplate}.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3257,9 +3439,10 @@ const validateForeignKeys = (pkg, acc) => {
         const safeBranchRef = sanitizeActionDiagnosticToken(branchRef, 96);
         pushDiag(acc, {
           column: "c0040",
+          expected: "Existing Branch Identification Code in B_01.03.c0010",
           filePath: b0401.filePath,
-          guidance: `Register branch "${safeBranchRef}" in B_01.03 or correct the Branch Identification Code reference in B_04.01 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Branch Identification Code "${safeBranchRef}" in B_04.01.c0040 does not exist in B_01.03.`,
+          guidance: `Register branch "${safeBranchRef}" in B_01.03.c0010 (reports/b_01.03.csv) or correct the Branch Identification Code reference in B_04.01.c0040 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Branch Identification Code "${safeBranchRef}" in B_04.01.c0040 (row ${row.rowNumber}) does not exist in B_01.03.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3294,11 +3477,14 @@ const validateForeignKeys = (pkg, acc) => {
         );
         pushDiag(acc, {
           column: "c0060",
+          expected: isDirectRank
+            ? "Existing identifier in B_05.01.c0010 (or B_01.02.c0010 for Rank 1 direct entity)"
+            : "Existing upstream ICT provider identifier in B_05.01.c0010",
           filePath: b0502.filePath,
           guidance: isDirectRank
-            ? `Register "${safeRecipientRef}" in B_05.01 (or B_01.02 for direct entity recipients) or correct c0060 in B_05.02 row ${row.rowNumber}.`
-            : `Register upstream ICT provider "${safeRecipientRef}" in B_05.01 or correct c0060 in B_05.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Direct ICT Provider / Recipient Identifier "${safeRecipientRef}" in B_05.02.c0060 does not exist in B_05.01.`,
+            ? `Register "${safeRecipientRef}" in B_05.01.c0010 (or B_01.02.c0010 for direct entity recipients) or correct c0060 in B_05.02 row ${row.rowNumber}.`
+            : `Register upstream ICT provider "${safeRecipientRef}" in B_05.01.c0010 or correct c0060 in B_05.02 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Direct ICT Provider / Recipient Identifier "${safeRecipientRef}" in B_05.02.c0060 (row ${row.rowNumber}) does not exist in B_05.01.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3321,9 +3507,10 @@ const validateForeignKeys = (pkg, acc) => {
         const safeEntityRef = sanitizeActionDiagnosticToken(entityRef, 96);
         pushDiag(acc, {
           column: "c0020",
+          expected: "Existing financial entity LEI in B_01.02.c0010",
           filePath: b0202.filePath,
-          guidance: `Register "${safeEntityRef}" in B_01.02 or fix the Entity Making Use LEI reference in B_02.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: Entity Making Use LEI "${safeEntityRef}" in B_02.02.c0020 does not exist in B_01.02.`,
+          guidance: `Register "${safeEntityRef}" in B_01.02.c0010 (reports/b_01.02.csv) or fix the Entity Making Use LEI reference in B_02.02.c0020 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Entity Making Use LEI "${safeEntityRef}" in B_02.02.c0020 (row ${row.rowNumber}) does not exist in B_01.02.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3341,9 +3528,10 @@ const validateForeignKeys = (pkg, acc) => {
         const safeProviderRef = sanitizeActionDiagnosticToken(providerRef, 96);
         pushDiag(acc, {
           column: "c0030",
+          expected: "Existing ICT provider identifier in B_05.01.c0010",
           filePath: b0202.filePath,
-          guidance: `Register "${safeProviderRef}" in B_05.01 or fix the ICT Provider Identifier reference in B_02.02 row ${row.rowNumber}.`,
-          message: `Orphan foreign key: ICT Provider Identifier "${safeProviderRef}" in B_02.02.c0030 does not exist in B_05.01.`,
+          guidance: `Register "${safeProviderRef}" in B_05.01.c0010 (reports/b_05.01.csv) or fix the ICT Provider Identifier reference in B_02.02.c0030 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: ICT Provider Identifier "${safeProviderRef}" in B_02.02.c0030 (row ${row.rowNumber}) does not exist in B_05.01.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3358,9 +3546,10 @@ const validateForeignKeys = (pkg, acc) => {
         const safeFnRef = sanitizeActionDiagnosticToken(fnRef, 96);
         pushDiag(acc, {
           column: "c0050",
+          expected: "Existing Function ID in B_06.01.c0010",
           filePath: b0202.filePath,
-          guidance: `Register Function ID "${safeFnRef}" in B_06.01 or correct the reference in B_02.02.c0050.`,
-          message: `Orphan foreign key: Function ID "${safeFnRef}" in B_02.02.c0050 does not exist in B_06.01.`,
+          guidance: `Register Function ID "${safeFnRef}" in B_06.01.c0010 (reports/b_06.01.csv) or correct the reference in B_02.02.c0050 row ${row.rowNumber}.`,
+          message: `Orphan foreign key: Function ID "${safeFnRef}" in B_02.02.c0050 (row ${row.rowNumber}) does not exist in B_06.01.c0010.`,
           rowNumber: row.rowNumber,
           ruleCode: "R807",
           severity: "blocking",
@@ -3561,6 +3750,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     const mandatorySpecs = [
       {
         column: "c0050",
+        expected: "eba_ZZ:x959 | eba_ZZ:x960 | eba_ZZ:x961 | eba_ZZ:x962",
         guidance:
           "Populate B_07.01.c0050 (substitutability assessment) with an exact EBA 4.0 code: eba_ZZ:x959 (Not substitutable), eba_ZZ:x960 (Highly complex), eba_ZZ:x961 (Medium), or eba_ZZ:x962 (Easy) (EBA rule v8884_m).",
         label: "substitutability assessment",
@@ -3568,6 +3758,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       },
       {
         column: "c0070",
+        expected:
+          "YYYY-MM-DD (e.g. 2026-10-15) or 9999-12-31 if not yet audited",
         guidance:
           "Populate B_07.01.c0070 (date of last audit on the ICT TPP) in ISO 8601 YYYY-MM-DD format, or enter sentinel date 9999-12-31 if no audit has been performed yet (EBA rule v8885_m).",
         label: "date of last audit",
@@ -3575,6 +3767,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       },
       {
         column: "c0080",
+        expected: "eba_BT:x28 (Yes) | eba_BT:x29 (No)",
         guidance:
           "Populate B_07.01.c0080 (existence of an exit plan) with eba_BT:x28 (Yes) or eba_BT:x29 (No) (EBA rule v8886_m).",
         label: "existence of an exit plan",
@@ -3582,6 +3775,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       },
       {
         column: "c0090",
+        expected:
+          "Optional (deactivated): eba_ZZ:x798 | eba_ZZ:x966 | eba_ZZ:x967 | eba_ZZ:x0",
         guidance:
           "Informational advisory only (EBA Status: Deactivated Mar 2025): EBA officially deactivated v8887_m in March 2025, so a blank B_07.01.c0090 will not reject your submission. If you choose to populate reintegration possibility, use eba_ZZ:x798 (Easy), eba_ZZ:x966 (Difficult), eba_ZZ:x967 (Highly complex), or eba_ZZ:x0 (Not applicable).",
         label: "reintegration possibility",
@@ -3589,6 +3784,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       },
       {
         column: "c0100",
+        expected: "eba_ZZ:x791 | eba_ZZ:x792 | eba_ZZ:x793 | eba_ZZ:x799",
         guidance:
           "Populate B_07.01.c0100 (impact of discontinuing ICT services) with eba_ZZ:x791 (Low), eba_ZZ:x792 (Medium), eba_ZZ:x793 (High), or eba_ZZ:x799 (Assessment not performed) (EBA rule v8888_m).",
         label: "impact of discontinuing ICT services",
@@ -3596,6 +3792,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       },
       {
         column: "c0110",
+        expected: "eba_BT:x28 | eba_BT:x29 | eba_BT:x21",
         guidance:
           "Populate B_07.01.c0110 (identification of alternative ICT third-party providers) with eba_BT:x28 (Yes), eba_BT:x29 (No), or eba_BT:x21 (Assessment not performed) (EBA 4.0 Errata 5 rule v88889_m).",
         label: "identification of alternative ICT providers",
@@ -3637,6 +3834,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           if (spec.ruleCode === "v8887_m") {
             pushDiag(acc, {
               column: spec.column,
+              expected: spec.expected,
               filePath: b0701.filePath,
               guidance: spec.guidance,
               message: `Advisory (${spec.ruleCode} · EBA Status: Deactivated Mar 2025): B_07.01 ${spec.column} (${spec.label}) is blank on row ${row.rowNumber}. Non-blocking notice only.`,
@@ -3651,9 +3849,10 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           hasConditionalError = true;
           pushDiag(acc, {
             column: spec.column,
+            expected: spec.expected,
             filePath: b0701.filePath,
             guidance: spec.guidance,
-            message: `Rule ${spec.ruleCode}: Mandatory B_07.01 ${spec.column} (${spec.label}) is blank on row ${row.rowNumber}.`,
+            message: `Rule ${spec.ruleCode}: Mandatory B_07.01 ${spec.column} (${spec.label}) is blank on row ${row.rowNumber}; expected ${spec.expected}.`,
             rowNumber: row.rowNumber,
             ruleCode: spec.ruleCode,
             severity: "blocking",
@@ -4950,14 +5149,15 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
 
       if (!isValidLeiSyntax(rawId) || !isValidLeiChecksum(rawId)) {
         hasLeiError = true;
+        const leiReason = describeLeiFailureReason(rawId);
         pushDiag(acc, {
           column: source.leiCol,
           filePath: table.filePath,
           guidance:
             source.template === "B_05.01"
-              ? `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in ${source.template}.${source.leiCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${source.typeCol} (EBA ${source.ruleCode}).`
-              : `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in ${source.template}.${source.leiCol} with no leading/trailing whitespace (EBA ${source.ruleCode}).`,
-          message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in ${source.template}.${source.leiCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA ${source.ruleCode}).`,
+              ? `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits (e.g. 5493001KJTIIGC8Y1R12) in ${source.template}.${source.leiCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID / eba_qCO:qx2002) in ${source.typeCol} (EBA ${source.ruleCode}).`
+              : `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits (e.g. 5493001KJTIIGC8Y1R12) in ${source.template}.${source.leiCol} with no leading/trailing whitespace (EBA ${source.ruleCode}).`,
+          message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in ${source.template}.${source.leiCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (${leiReason}; expected ^[A-Z0-9]{18}[0-9]{2}$, e.g. 5493001KJTIIGC8Y1R12; EBA ${source.ruleCode}).`,
           rowNumber: row.rowNumber,
           ruleCode: source.ruleCode,
           severity: "blocking",
@@ -5018,12 +5218,13 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
           !isValidLeiChecksum(rawAdditionalId)
         ) {
           hasLeiError = true;
+          const leiReason = describeLeiFailureReason(rawAdditionalId);
           pushDiag(acc, {
             column: "c0030",
             filePath: b0501.filePath,
             guidance:
-              "Enter a valid 20-character uppercase ISO 17442 LEI satisfying Mod-97-10 check digits in B_05.01.c0030 when c0040 declares LEI (eba_qCO:qx2000) (EBA VR_77).",
-            message: `Additional provider LEI "${sanitizeActionDiagnosticToken(rawAdditionalId)}" in B_05.01.c0030 (row ${row.rowNumber}) failed ISO 17442 format or Mod-97-10 checksum verification (EBA VR_77).`,
+              "Enter a valid 20-character uppercase ISO 17442 LEI satisfying Mod-97-10 check digits (e.g. 5493001KJTIIGC8Y1R12) in B_05.01.c0030 when c0040 declares LEI (eba_qCO:qx2000) (EBA VR_77).",
+            message: `Additional provider LEI "${sanitizeActionDiagnosticToken(rawAdditionalId)}" in B_05.01.c0030 (row ${row.rowNumber}) failed ISO 17442 format or Mod-97-10 checksum verification (${leiReason}; expected ^[A-Z0-9]{18}[0-9]{2}$, e.g. 5493001KJTIIGC8Y1R12; EBA VR_77).`,
             rowNumber: row.rowNumber,
             ruleCode: "VR_77",
             severity: "blocking",
@@ -5106,11 +5307,12 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
 
         if (!isValidLeiSyntax(rawId) || !isValidLeiChecksum(rawId)) {
           hasLeiError = true;
+          const leiReason = describeLeiFailureReason(rawId);
           pushDiag(acc, {
             column: idCol,
             filePath: b0502.filePath,
-            guidance: `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in B_05.02.${idCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${typeCol} (EBA VR_71).`,
-            message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA VR_71).`,
+            guidance: `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits (e.g. 5493001KJTIIGC8Y1R12) in B_05.02.${idCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID / eba_qCO:qx2002) in ${typeCol} (EBA VR_71).`,
+            message: `Invalid LEI "${sanitizeActionDiagnosticToken(rawId, 96)}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (${leiReason}; expected ^[A-Z0-9]{18}[0-9]{2}$, e.g. 5493001KJTIIGC8Y1R12; EBA VR_71).`,
             rowNumber: row.rowNumber,
             ruleCode: "VR_71",
             severity: "blocking",
@@ -5228,11 +5430,13 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
         record.legalName ?? "",
         120
       );
+      const nameCol = item.template === "B_05.01" ? "c0050" : "c0020";
       pushDiag(acc, {
-        column: item.template === "B_05.01" ? "c0050" : "c0020",
+        column: nameCol,
+        expected: safeRecordName,
         filePath: item.filePath,
-        guidance: `Update reported legal name to match the official GLEIF legal name: "${safeRecordName}".`,
-        message: `Legal name drift vs. GLEIF for ${item.lei}: reported "${safeReportedName}" differs from "${safeRecordName}" (EBA ${ruleCode}).`,
+        guidance: `Update ${item.template}.${nameCol} legal name for LEI "${item.lei}" to match the official GLEIF legal name: "${safeRecordName}".`,
+        message: `Legal name drift vs. GLEIF for ${item.lei} in ${item.template}.${nameCol} (row ${item.rowNumber}): reported "${safeReportedName}" differs from "${safeRecordName}" (EBA ${ruleCode}).`,
         rowNumber: item.rowNumber,
         ruleCode,
         severity: "blocking",
@@ -5251,20 +5455,23 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
       if (item.template === "B_01.02") {
         pushDiag(acc, {
           column: "c0030",
+          expected: `eba_GA:${safeRecordCountry}`,
           filePath: item.filePath,
-          guidance: `Update B_01.02.c0030 country code to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}" (EBA VR_16).`,
-          message: `Country code mismatch vs. GLEIF for ${item.lei}: reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (EBA VR_16).`,
+          guidance: `Update B_01.02.c0030 country code for LEI "${item.lei}" to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}" (EBA VR_16).`,
+          message: `Country code mismatch vs. GLEIF for ${item.lei} in B_01.02.c0030 (row ${item.rowNumber}): reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (expected "eba_GA:${safeRecordCountry}", EBA VR_16).`,
           rowNumber: item.rowNumber,
           ruleCode: "VR_16",
           severity: "blocking",
           template: item.template,
         });
       } else {
+        const countryCol = item.template === "B_05.01" ? "c0080" : "c0030";
         pushDiag(acc, {
-          column: item.template === "B_05.01" ? "c0080" : "c0030",
+          column: countryCol,
+          expected: `eba_GA:${safeRecordCountry}`,
           filePath: item.filePath,
-          guidance: `Update country code to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}".`,
-          message: `Country code mismatch vs. GLEIF for ${item.lei}: reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (EBA ${ruleCode}).`,
+          guidance: `Update ${item.template}.${countryCol} country code for LEI "${item.lei}" to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}".`,
+          message: `Country code mismatch vs. GLEIF for ${item.lei} in ${item.template}.${countryCol} (row ${item.rowNumber}): reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (expected "eba_GA:${safeRecordCountry}", EBA ${ruleCode}).`,
           rowNumber: item.rowNumber,
           ruleCode,
           severity: "blocking",
@@ -5721,6 +5928,7 @@ const validateClosedDomainEnums = (pkg, acc) => {
   for (const issue of issues) {
     pushDiag(acc, {
       column: issue.column,
+      expected: issue.expected,
       filePath: issue.tableFile,
       guidance: issue.guidance,
       message: issue.message,
@@ -5750,32 +5958,36 @@ const isStrictNonNegativeDecimal = (raw) => {
 const B0101_V88XX_SPECS = [
   {
     column: "c0030",
+    expected: "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
     guidance:
-      "Populate B_01.01.c0030 (country of the reporting entity) with an exact EBA country code (e.g. eba_GA:LU) (EBA rule v8873_m).",
+      "Populate B_01.01.c0030 (country of the reporting entity) with an exact EBA country code (e.g. eba_GA:LU, eba_GA:DE) (EBA rule v8873_m).",
     label: "country of the entity",
     ruleCode: "v8873_m",
     triggerColumns: ["c0020", "c0040", "c0050", "c0060"],
   },
   {
     column: "c0040",
+    expected: "eba_CT:<code_id> (e.g. eba_CT:x12, eba_CT:x318)",
     guidance:
-      "Populate B_01.01.c0040 (type of financial entity) with an exact EBA eba_CT:* code (EBA rule v8874_m).",
+      "Populate B_01.01.c0040 (type of financial entity) with an exact EBA eba_CT:* code (e.g. eba_CT:x12 for credit institution, eba_CT:x318) (EBA rule v8874_m).",
     label: "type of entity",
     ruleCode: "v8874_m",
     triggerColumns: ["c0020", "c0030", "c0050", "c0060"],
   },
   {
     column: "c0050",
+    expected: "Competent authority identifier (e.g. DE-BAFIN, LU-CSSF, IE-CBI)",
     guidance:
-      "Populate B_01.01.c0050 (competent authority) on the reporting entity row (EBA rule v8875_m).",
+      "Populate B_01.01.c0050 (competent authority, e.g. DE-BAFIN, LU-CSSF, IE-CBI) on the reporting entity row (EBA rule v8875_m).",
     label: "competent authority",
     ruleCode: "v8875_m",
     triggerColumns: ["c0020", "c0030", "c0040", "c0060"],
   },
   {
     column: "c0060",
+    expected: "YYYY-MM-DD (e.g. 2026-12-31)",
     guidance:
-      "Populate B_01.01.c0060 (date of reporting) in strict ISO 8601 YYYY-MM-DD format (EBA rule v8876_m).",
+      "Populate B_01.01.c0060 (date of reporting) in strict ISO 8601 YYYY-MM-DD format (e.g. 2026-12-31) (EBA rule v8876_m).",
     label: "date of reporting",
     ruleCode: "v8876_m",
     triggerColumns: ["c0020", "c0030", "c0040", "c0050"],
@@ -5798,62 +6010,71 @@ const B0102_ALL_FACT_COLS = [
 const B0102_V88XX_SPECS = [
   {
     column: "c0020",
+    expected: "Official legal name matching GLEIF record",
     guidance:
-      "Populate B_01.02.c0020 (legal name of the entity within scope) (EBA rule v8858_m).",
+      "Populate B_01.02.c0020 (official legal name of the entity within scope, matching GLEIF) (EBA rule v8858_m).",
     label: "name of the entity",
     ruleCode: "v8858_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0020"),
   },
   {
     column: "c0030",
+    expected: "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
     guidance:
-      "Populate B_01.02.c0030 (country of the entity) with an exact eba_GA:<ISO2> code (EBA rule v8859_m).",
+      "Populate B_01.02.c0030 (country of the entity) with an exact eba_GA:<ISO2> code (e.g. eba_GA:DE, eba_GA:LU) (EBA rule v8859_m).",
     label: "country of the entity",
     ruleCode: "v8859_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0030"),
   },
   {
     column: "c0040",
+    expected: "eba_CT:<code_id> (e.g. eba_CT:x12)",
     guidance:
-      "Populate B_01.02.c0040 (type of financial entity) with an exact eba_CT:* code (EBA rule v8860_m).",
+      "Populate B_01.02.c0040 (type of financial entity) with an exact eba_CT:* code (e.g. eba_CT:x12) (EBA rule v8860_m).",
     label: "type of entity",
     ruleCode: "v8860_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0040"),
   },
   {
     column: "c0050",
+    expected:
+      "eba_RP:x21 | eba_RP:x53 | eba_RP:x551 | eba_RP:x56 | eba_RP:x210",
     guidance:
-      "Populate B_01.02.c0050 (hierarchy within the group) with one of the 5 allowed eba_RP:* codes (EBA rule v8861_m).",
+      "Populate B_01.02.c0050 (hierarchy within the group) with one of the 5 allowed eba_RP:* codes: eba_RP:x21 (standalone), eba_RP:x53 (ultimate parent), eba_RP:x551 (intermediate parent), eba_RP:x56 (subsidiary), or eba_RP:x210 (other entity in scope) (EBA rule v8861_m).",
     label: "hierarchy of the entity within the group",
     ruleCode: "v8861_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0050"),
   },
   {
     column: "c0060",
+    expected: "20-char ISO 17442 LEI (e.g. 5493001KJTIIGC8Y1R12)",
     guidance:
-      "Populate B_01.02.c0060 with the 20-character LEI of the direct parent undertaking for group subsidiaries/non-ultimate parents (EBA rule v8862_m).",
+      "Populate B_01.02.c0060 with the 20-character ISO 17442 LEI (^[A-Z0-9]{18}[0-9]{2}$, e.g. 5493001KJTIIGC8Y1R12) of the direct parent undertaking for group subsidiaries/non-ultimate parents (EBA rule v8862_m).",
     label: "LEI of the direct parent undertaking",
     ruleCode: "v8862_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0060"),
   },
   {
     column: "c0070",
+    expected: "YYYY-MM-DD (e.g. 2026-12-31)",
     guidance:
-      "Populate B_01.02.c0070 (date of last update) in ISO 8601 YYYY-MM-DD format (EBA rule v8863_m).",
+      "Populate B_01.02.c0070 (date of last update) in ISO 8601 YYYY-MM-DD format (e.g. 2026-12-31) (EBA rule v8863_m).",
     label: "date of last update",
     ruleCode: "v8863_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0070"),
   },
   {
     column: "c0080",
+    expected: "YYYY-MM-DD (e.g. 2025-01-17)",
     guidance:
-      "Populate B_01.02.c0080 (date of integration in the RoI) in ISO 8601 YYYY-MM-DD format (EBA rule v8864_m).",
+      "Populate B_01.02.c0080 (date of integration in the RoI) in ISO 8601 YYYY-MM-DD format (e.g. 2025-01-17) (EBA rule v8864_m).",
     label: "date of integration in the RoI",
     ruleCode: "v8864_m",
     triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0080"),
   },
   {
     column: "c0090",
+    expected: "YYYY-MM-DD or sentinel 9999-12-31 for active entities",
     guidance:
       "Populate B_01.02.c0090 (date of deletion in the RoI) with ISO 8601 YYYY-MM-DD, or sentinel 9999-12-31 for active entities not deleted from the RoI (EBA rule v8865_m).",
     label: "date of deletion in the RoI",
@@ -5865,24 +6086,28 @@ const B0102_V88XX_SPECS = [
 const B0201_V88XX_SPECS = [
   {
     column: "c0050",
+    expected: "Plain non-negative decimal (e.g. 420000 or 420000.50)",
     guidance:
-      "Populate B_02.01.c0050 (annual expense or estimated cost) with a plain non-negative number (EBA rule v8866_m).",
+      "Populate B_02.01.c0050 (annual expense or estimated cost) with a plain non-negative decimal number (e.g. 420000 or 420000.50, dot decimal, no currency symbols) (EBA rule v8866_m).",
     label: "annual expense or estimated cost",
     ruleCode: "v8866_m",
     triggerColumns: ["c0020", "c0030", "c0040"],
   },
   {
     column: "c0040",
+    expected: "eba_CU:<ISO3> (e.g. eba_CU:EUR, eba_CU:USD)",
     guidance:
-      "Populate B_02.01.c0040 (currency of annual expense) with an exact eba_CU:<ISO3> code (EBA rule v8867_m).",
+      "Populate B_02.01.c0040 (currency of annual expense) with an exact eba_CU:<ISO3> code (e.g. eba_CU:EUR) (EBA rule v8867_m).",
     label: "currency of annual expense",
     ruleCode: "v8867_m",
     triggerColumns: ["c0020", "c0030", "c0050"],
   },
   {
     column: "c0020",
+    expected:
+      "eba_CO:x1 (standalone) | eba_CO:x2 (overarching) | eba_CO:x3 (subsequent)",
     guidance:
-      "Populate B_02.01.c0020 (type of contractual arrangement) with eba_CO:x1, eba_CO:x2, or eba_CO:x3 (EBA rule v8868_m).",
+      "Populate B_02.01.c0020 (type of contractual arrangement) with eba_CO:x1 (standalone), eba_CO:x2 (overarching), or eba_CO:x3 (subsequent/associated) (EBA rule v8868_m).",
     label: "type of contractual arrangement",
     ruleCode: "v8868_m",
     triggerColumns: ["c0030", "c0040", "c0050"],
@@ -5905,22 +6130,26 @@ const B0202_TRIGGER_POOL = [
 const B0202_V88XX_SPECS = [
   {
     column: "c0040",
+    expected: "eba_qCO:qx2000..eba_qCO:qx2005 (e.g. eba_qCO:qx2000 for LEI)",
     guidance:
-      "Populate B_02.02.c0040 (type of code to identify the ICT third-party service provider, e.g. eba_qCO:qx2000) (EBA rule v8869_m).",
+      "Populate B_02.02.c0040 (type of code to identify the ICT third-party service provider, e.g. eba_qCO:qx2000 for LEI or eba_qCO:qx2002 for EUID) (EBA rule v8869_m).",
     label: "type of code to identify ICT provider",
     ruleCode: "v8869_m",
     triggerColumns: B0202_TRIGGER_POOL.filter((c) => c !== "c0040"),
   },
   {
     column: "c0070",
+    expected: "YYYY-MM-DD (e.g. 2025-01-01)",
     guidance:
-      "Populate B_02.02.c0070 (start date of contractual arrangement) in ISO 8601 YYYY-MM-DD format (EBA rule v8870_m).",
+      "Populate B_02.02.c0070 (start date of contractual arrangement) in ISO 8601 YYYY-MM-DD format (e.g. 2025-01-01) (EBA rule v8870_m).",
     label: "start date of contractual arrangement",
     ruleCode: "v8870_m",
     triggerColumns: B0202_TRIGGER_POOL.filter((c) => c !== "c0070"),
   },
   {
     column: "c0080",
+    expected:
+      "YYYY-MM-DD (e.g. 2028-12-31) or 9999-12-31 for open-ended contracts",
     guidance:
       "Populate B_02.02.c0080 (end date of contractual arrangement) in ISO 8601 YYYY-MM-DD format, or 9999-12-31 for open-ended contracts (EBA rule v8871_m).",
     label: "end date of contractual arrangement",
@@ -5946,22 +6175,25 @@ const B0501_ALL_FACT_COLS = [
 const B0501_V88XX_SPECS = [
   {
     column: "c0020",
+    expected: "eba_qCO:qx2000..eba_qCO:qx2005 (e.g. eba_qCO:qx2000 for LEI)",
     guidance:
-      "Populate B_05.01.c0020 (type of code to identify the ICT provider, e.g. eba_qCO:qx2000 for LEI) (EBA rule v8850_m).",
+      "Populate B_05.01.c0020 (type of code to identify the ICT provider, e.g. eba_qCO:qx2000 for LEI or eba_qCO:qx2002 for EUID) (EBA rule v8850_m).",
     label: "type of code to identify ICT provider",
     ruleCode: "v8850_m",
     triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0020"),
   },
   {
     column: "c0050",
+    expected: "Official legal name of the ICT third-party service provider",
     guidance:
-      "Populate B_05.01.c0050 (legal name of the ICT third-party service provider) (EBA rule v8851_m).",
+      "Populate B_05.01.c0050 (legal name of the ICT third-party service provider, matching GLEIF/BRIS) (EBA rule v8851_m).",
     label: "legal name of the ICT provider",
     ruleCode: "v8851_m",
     triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0050"),
   },
   {
     column: "c0060",
+    expected: "Legal name transliterated into Latin characters",
     guidance:
       "Populate B_05.01.c0060 (name of the ICT third-party service provider in Latin alphabet) (EBA rule v8852_m).",
     label: "name of the ICT provider in Latin alphabet",
@@ -5970,6 +6202,7 @@ const B0501_V88XX_SPECS = [
   },
   {
     column: "c0070",
+    expected: "eba_CT:x212 (legal person) | eba_CT:x213 (natural person)",
     guidance:
       "Populate B_05.01.c0070 (type of person: eba_CT:x212 legal person or eba_CT:x213 natural person) (EBA rule v8853_m).",
     label: "type of person of the ICT provider",
@@ -5978,14 +6211,16 @@ const B0501_V88XX_SPECS = [
   },
   {
     column: "c0080",
+    expected: "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:US)",
     guidance:
-      "Populate B_05.01.c0080 (country of headquarters) with an exact eba_GA:<ISO2> code (EBA rule v8854_m).",
+      "Populate B_05.01.c0080 (country of headquarters) with an exact eba_GA:<ISO2> code (e.g. eba_GA:DE, eba_GA:US) (EBA rule v8854_m).",
     label: "country of headquarters",
     ruleCode: "v8854_m",
     triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0080"),
   },
   {
     column: "c0110",
+    expected: "Ultimate parent LEI/EUID (self-reference c0010 if standalone)",
     guidance:
       "Populate B_05.01.c0110 (identification code of the ultimate parent undertaking; self-reference c0010 when the provider is its own ultimate parent) (EBA rule v8855_m).",
     label: "ultimate parent undertaking identifier",
@@ -6008,30 +6243,34 @@ const B0601_TRIGGER_POOL = [
 const B0601_V88XX_SPECS = [
   {
     column: "c0020",
+    expected: "eba_TA:<code_id> (e.g. eba_TA:x28, eba_TA:x276)",
     guidance:
-      "Populate B_06.01.c0020 (licensed activity) with an exact EBA eba_TA:* code (EBA rule v8877_m).",
+      "Populate B_06.01.c0020 (licensed activity) with an exact EBA eba_TA:* code (e.g. eba_TA:x28, eba_TA:x276) (EBA rule v8877_m).",
     label: "licensed activity",
     ruleCode: "v8877_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0020"),
   },
   {
     column: "c0030",
+    expected: "Non-empty business function name",
     guidance:
-      "Populate B_06.01.c0030 (function name) on every populated B_06.01 row (EBA rule v8878_m).",
+      "Populate B_06.01.c0030 (function name, e.g. Core Payment Clearing) on every populated B_06.01 row (EBA rule v8878_m).",
     label: "function name",
     ruleCode: "v8878_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0030"),
   },
   {
     column: "c0050",
+    expected: "eba_BT:x28 (Yes) | eba_BT:x29 (No) | eba_BT:x21 (Not performed)",
     guidance:
-      "Populate B_06.01.c0050 (criticality or importance assessment: eba_BT:x28, eba_BT:x29, or eba_BT:x21) (EBA rule v8879_m).",
+      "Populate B_06.01.c0050 (criticality or importance assessment: eba_BT:x28 Yes, eba_BT:x29 No, or eba_BT:x21 Assessment not performed) (EBA rule v8879_m).",
     label: "criticality or importance assessment",
     ruleCode: "v8879_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0050"),
   },
   {
     column: "c0070",
+    expected: "YYYY-MM-DD (e.g. 2026-11-15) or 9999-12-31 if not yet performed",
     guidance:
       "Populate B_06.01.c0070 (date of last criticality assessment) in YYYY-MM-DD format, or 9999-12-31 if not yet performed (EBA rule v8880_m).",
     label: "date of last criticality assessment",
@@ -6040,24 +6279,28 @@ const B0601_V88XX_SPECS = [
   },
   {
     column: "c0080",
+    expected: "Whole non-negative integer in hours (e.g. 4, 24)",
     guidance:
-      "Populate B_06.01.c0080 (recovery time objective in whole hours) (EBA rule v8881_m).",
+      "Populate B_06.01.c0080 (recovery time objective in whole non-negative hours, e.g. 4 or 24) (EBA rule v8881_m).",
     label: "recovery time objective (RTO)",
     ruleCode: "v8881_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0080"),
   },
   {
     column: "c0090",
+    expected: "Whole non-negative integer in hours (e.g. 1, 4)",
     guidance:
-      "Populate B_06.01.c0090 (recovery point objective in whole hours) (EBA rule v8882_m).",
+      "Populate B_06.01.c0090 (recovery point objective in whole non-negative hours, e.g. 1 or 4) (EBA rule v8882_m).",
     label: "recovery point objective (RPO)",
     ruleCode: "v8882_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0090"),
   },
   {
     column: "c0100",
+    expected:
+      "eba_ZZ:x791 (Low) | eba_ZZ:x792 (Medium) | eba_ZZ:x793 (High) | eba_ZZ:x799",
     guidance:
-      "Populate B_06.01.c0100 (impact of discontinuing the function: eba_ZZ:x791, x792, x793, or x799) (EBA rule v8883_m).",
+      "Populate B_06.01.c0100 (impact of discontinuing the function: eba_ZZ:x791 Low, eba_ZZ:x792 Medium, eba_ZZ:x793 High, or eba_ZZ:x799 Assessment not performed) (EBA rule v8883_m).",
     label: "impact of discontinuing the function",
     ruleCode: "v8883_m",
     triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0100"),
@@ -6094,9 +6337,10 @@ const emitMandatoryColumnRuleSpecs = ({
     count += 1;
     pushDiag(acc, {
       column: spec.column,
+      expected: spec.expected,
       filePath,
       guidance: spec.guidance,
-      message: `Rule ${spec.ruleCode}: Mandatory ${template} ${spec.column} (${spec.label}) is empty on row ${row.rowNumber}.`,
+      message: `Rule ${spec.ruleCode}: Mandatory ${template} ${spec.column} (${spec.label}) is empty on row ${row.rowNumber}; expected ${spec.expected}.`,
       rowNumber: row.rowNumber,
       ruleCode: spec.ruleCode,
       severity: "warning",
@@ -6133,8 +6377,8 @@ const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
           column: "c0010",
           filePath: b0101.filePath,
           guidance:
-            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.01.c0010 (EBA rule v8890_m).",
-          message: `Rule v8890_m: B_01.01.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ (e.g. 5493001KJTIIGC8Y1R12) in B_01.01.c0010 (EBA rule v8890_m).",
+          message: `Rule v8890_m: B_01.01.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber} (${describeLeiFailureReason(rawC0010)}; e.g. 5493001KJTIIGC8Y1R12).`,
           rowNumber: row.rowNumber,
           ruleCode: "v8890_m",
           severity: "warning",
@@ -6172,8 +6416,8 @@ const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
           column: "c0010",
           filePath: b0102.filePath,
           guidance:
-            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.02.c0010 (EBA rule v8891_m).",
-          message: `Rule v8891_m: B_01.02.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ (e.g. 5493001KJTIIGC8Y1R12) in B_01.02.c0010 (EBA rule v8891_m).",
+          message: `Rule v8891_m: B_01.02.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber} (${describeLeiFailureReason(rawC0010)}; e.g. 5493001KJTIIGC8Y1R12).`,
           rowNumber: row.rowNumber,
           ruleCode: "v8891_m",
           severity: "warning",
@@ -6192,8 +6436,8 @@ const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
           column: "c0060",
           filePath: b0102.filePath,
           guidance:
-            "Enter a strict 20-character uppercase alphanumeric direct parent LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.02.c0060 (EBA rule v8826_m).",
-          message: `Rule v8826_m: B_01.02.c0060 direct parent LEI "${sanitizeActionDiagnosticToken(rawC0060)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+            "Enter a strict 20-character uppercase alphanumeric direct parent LEI matching ^[A-Z0-9]{18}[0-9]{2}$ (e.g. 5493001KJTIIGC8Y1R12) in B_01.02.c0060 (EBA rule v8826_m).",
+          message: `Rule v8826_m: B_01.02.c0060 direct parent LEI "${sanitizeActionDiagnosticToken(rawC0060)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber} (${describeLeiFailureReason(rawC0060)}; e.g. 5493001KJTIIGC8Y1R12).`,
           rowNumber: row.rowNumber,
           ruleCode: "v8826_m",
           severity: "warning",
@@ -6231,10 +6475,11 @@ const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
         warningCount += 1;
         pushDiag(acc, {
           column: "c0040",
+          expected: "eba_GA:<ISO2> (e.g. eba_GA:DE, eba_GA:LU)",
           filePath: b0103.filePath,
           guidance:
             "Populate B_01.03.c0040 (country of the branch, e.g. eba_GA:DE) whenever branch name c0030 is reported (EBA rule v8856_m).",
-          message: `Rule v8856_m: B_01.03.c0040 (country of the branch) is mandatory when c0030 is populated on row ${row.rowNumber}.`,
+          message: `Rule v8856_m: B_01.03.c0040 (country of the branch) is mandatory when c0030 is populated on row ${row.rowNumber}; expected eba_GA:<ISO2> (e.g. eba_GA:DE).`,
           rowNumber: row.rowNumber,
           ruleCode: "v8856_m",
           severity: "warning",
@@ -6246,6 +6491,7 @@ const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
         warningCount += 1;
         pushDiag(acc, {
           column: "c0030",
+          expected: "Non-empty branch legal or operating name",
           filePath: b0103.filePath,
           guidance:
             "Populate B_01.03.c0030 (name of the branch) whenever branch country c0040 is reported (EBA rule v8857_m).",
