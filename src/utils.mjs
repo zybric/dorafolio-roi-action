@@ -335,6 +335,9 @@ export const detectCsvDelimiter = (firstLine) => {
   return semicolonCount > commaCount ? ";" : ",";
 };
 
+export const isSingleEmptyCellRow = (row) =>
+  row.length === 1 && String(row[0] ?? "").trim().length === 0;
+
 export const parseCsvText = (rawText, { trimCells = true } = {}) => {
   const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
 
@@ -380,11 +383,7 @@ export const parseCsvText = (rawText, { trimCells = true } = {}) => {
       }
 
       pushCell();
-
-      if (currentRow.some((cell) => cell.trim().length > 0)) {
-        rows.push(currentRow);
-      }
-
+      rows.push(currentRow);
       currentRow = [];
     } else {
       currentField += ch;
@@ -393,10 +392,11 @@ export const parseCsvText = (rawText, { trimCells = true } = {}) => {
 
   if (currentField.length > 0 || currentRow.length > 0) {
     pushCell();
+    rows.push(currentRow);
+  }
 
-    if (currentRow.some((cell) => cell.trim().length > 0)) {
-      rows.push(currentRow);
-    }
+  while (rows.length > 1 && isSingleEmptyCellRow(rows.at(-1) ?? [])) {
+    rows.pop();
   }
 
   return { delimiter, rows, unclosedQuote: inQuotes };

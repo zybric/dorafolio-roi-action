@@ -10,7 +10,7 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.3.0";
+const ACTION_VERSION = "1.3.1";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -999,6 +999,9 @@ const detectCsvDelimiter = (firstLine) => {
   return semicolonCount > commaCount ? ";" : ",";
 };
 
+const isSingleEmptyCellRow = (row) =>
+  row.length === 1 && String(row[0] ?? "").trim().length === 0;
+
 const parseCsvText = (rawText, { trimCells = true } = {}) => {
   const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
 
@@ -1044,11 +1047,7 @@ const parseCsvText = (rawText, { trimCells = true } = {}) => {
       }
 
       pushCell();
-
-      if (currentRow.some((cell) => cell.trim().length > 0)) {
-        rows.push(currentRow);
-      }
-
+      rows.push(currentRow);
       currentRow = [];
     } else {
       currentField += ch;
@@ -1057,10 +1056,11 @@ const parseCsvText = (rawText, { trimCells = true } = {}) => {
 
   if (currentField.length > 0 || currentRow.length > 0) {
     pushCell();
+    rows.push(currentRow);
+  }
 
-    if (currentRow.some((cell) => cell.trim().length > 0)) {
-      rows.push(currentRow);
-    }
+  while (rows.length > 1 && isSingleEmptyCellRow(rows.at(-1) ?? [])) {
+    rows.pop();
   }
 
   return { delimiter, rows, unclosedQuote: inQuotes };
@@ -3163,9 +3163,11 @@ const matrixToTable = (
   for (let rowIndex = 1; rowIndex < matrix.length; rowIndex += 1) {
     const rawCells = matrix[rowIndex] ?? [];
 
-    if (!rawCells.some((cell) => cell.trim().length > 0)) {
+    if (isSingleEmptyCellRow(rawCells)) {
       continue;
     }
+
+    const hasAnyValue = rawCells.some((cell) => cell.trim().length > 0);
 
     if (
       csvStructuralErrors &&
@@ -3179,6 +3181,18 @@ const matrixToTable = (
         kind: "ragged_row",
         rowNumber: rowIndex + 1,
       });
+    } else if (csvStructuralErrors && !hasAnyValue && rawCells.length > 1) {
+      csvStructuralErrors.push({
+        actualColumns: rawCells.length,
+        expectedColumns: headerRow.length,
+        filePath,
+        kind: "empty_delimited_row",
+        rowNumber: rowIndex + 1,
+      });
+    }
+
+    if (!hasAnyValue) {
+      continue;
     }
 
     const values = Object.create(null);
@@ -3232,6 +3246,10 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   for (let rowIndex = 0; rowIndex < matrix.length; rowIndex += 1) {
     const row = matrix[rowIndex] ?? [];
 
+    if (rowIndex > 0 && isSingleEmptyCellRow(row)) {
+      continue;
+    }
+
     if (
       csvStructuralErrors &&
       rowIndex > 0 &&
@@ -3243,6 +3261,19 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
         expectedColumns: headerLength,
         filePath,
         kind: "ragged_row",
+        rowNumber: rowIndex + 1,
+      });
+    } else if (
+      csvStructuralErrors &&
+      rowIndex > 0 &&
+      row.length > 1 &&
+      !row.some((cell) => cell.trim().length > 0)
+    ) {
+      csvStructuralErrors.push({
+        actualColumns: row.length,
+        expectedColumns: headerLength,
+        filePath,
+        kind: "empty_delimited_row",
         rowNumber: rowIndex + 1,
       });
     }
@@ -3281,7 +3312,7 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   return { duplicateParameters, parameterRows, parameters, rawParameters };
 };
 
-const parseFilingIndicatorRows = (matrix, filePath) => {
+const parseFilingIndicatorRows = (matrix, filePath, csvStructuralErrors) => {
   if (matrix.length === 0) {
     return { filePath, rawHeaders: [], rows: [] };
   }
@@ -3296,7 +3327,31 @@ const parseFilingIndicatorRows = (matrix, filePath) => {
   for (let rowIndex = startIndex; rowIndex < matrix.length; rowIndex += 1) {
     const row = matrix[rowIndex] ?? [];
 
+    if (isSingleEmptyCellRow(row)) {
+      continue;
+    }
+
     if (!row.some((cell) => cell.trim().length > 0)) {
+      if (rowIndex > 0 && csvStructuralErrors && row.length > 1) {
+        if (rawHeaders.length > 0 && row.length !== rawHeaders.length) {
+          csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: rawHeaders.length,
+            filePath,
+            kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        } else {
+          csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: rawHeaders.length || 2,
+            filePath,
+            kind: "empty_delimited_row",
+            rowNumber: rowIndex + 1,
+          });
+        }
+      }
+
       continue;
     }
 
@@ -3828,12 +3883,27 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
       for (let rowIndex = 1; rowIndex < parsedCsv.rows.length; rowIndex += 1) {
         const row = parsedCsv.rows[rowIndex] ?? [];
 
+        if (isSingleEmptyCellRow(row)) {
+          continue;
+        }
+
         if (headerLength > 0 && row.length !== headerLength) {
           state.csvStructuralErrors.push({
             actualColumns: row.length,
             expectedColumns: headerLength,
             filePath: normalizedPath,
             kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        } else if (
+          row.length > 1 &&
+          !row.some((cell) => cell.trim().length > 0)
+        ) {
+          state.csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: headerLength,
+            filePath: normalizedPath,
+            kind: "empty_delimited_row",
             rowNumber: rowIndex + 1,
           });
         }
@@ -3952,7 +4022,8 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
       state.filingIndicatorsPath = normalizedPath;
       state.filingIndicators = parseFilingIndicatorRows(
         parsedCsv.rows,
-        normalizedPath
+        normalizedPath,
+        state.csvStructuralErrors
       );
     }
 
@@ -7488,6 +7559,18 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         guidance:
           'Close all RFC-4180 double-quoted fields properly (escape embedded quotes as "") so subsequent CSV rows are not swallowed.',
         message: `Unclosed double quote reached end-of-file in "${safeErrPath}" (EBA Error 809), which can silently merge or swallow subsequent rows.`,
+        rowNumber: err.rowNumber,
+        ruleCode: "Error 809",
+        severity: "blocking",
+        template: err.filePath,
+      });
+    } else if (err.kind === "empty_delimited_row") {
+      pushDiag(acc, {
+        column: "CSV Columns",
+        filePath: err.filePath,
+        guidance:
+          "Remove empty comma-only rows exported by spreadsheets from the CSV data section.",
+        message: `Empty comma-only CSV row ${err.rowNumber ?? "?"} in "${safeErrPath}" contains ${err.actualColumns ?? "?"} empty delimited column(s) with no data values (EBA Error 809).`,
         rowNumber: err.rowNumber,
         ruleCode: "Error 809",
         severity: "blocking",
@@ -12906,11 +12989,7 @@ const splitCsvHeaderLine = (rawHeaderLine) => {
 };
 
 const findEmptyHeaderColumnPositions = (headers) => {
-  if (
-    !Array.isArray(headers) ||
-    headers.length === 0 ||
-    !headers.some((header) => String(header ?? "").trim().length > 0)
-  ) {
+  if (!Array.isArray(headers) || headers.length === 0) {
     return [];
   }
 
@@ -12995,7 +13074,11 @@ const validateEbaV56EmptyHeaderCells = (pkg, acc) => {
     }
   }
 
-  if (pkg.manifest.parametersRawHeaderLine !== undefined) {
+  if (
+    pkg.manifest.parametersRawHeaderLine !== undefined &&
+    (pkg.manifest.parametersRawHeaderLine.length > 0 ||
+      Object.keys(pkg.parameters).length > 0)
+  ) {
     const emptyPositions = findEmptyHeaderColumnPositions(
       splitCsvHeaderLine(pkg.manifest.parametersRawHeaderLine)
     );

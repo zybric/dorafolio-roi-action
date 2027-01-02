@@ -21,6 +21,7 @@ import { isPathInsideRoot, resolveSafeWorkspacePath } from "./security.mjs";
 import {
   decodeUtf8WithDiagnostics,
   extractRawCsvFirstLine,
+  isSingleEmptyCellRow,
   parseCsvText,
   stripDiagnosticControlChars,
   truncateWellFormed,
@@ -208,9 +209,11 @@ const matrixToTable = (
   for (let rowIndex = 1; rowIndex < matrix.length; rowIndex += 1) {
     const rawCells = matrix[rowIndex] ?? [];
 
-    if (!rawCells.some((cell) => cell.trim().length > 0)) {
+    if (isSingleEmptyCellRow(rawCells)) {
       continue;
     }
+
+    const hasAnyValue = rawCells.some((cell) => cell.trim().length > 0);
 
     if (
       csvStructuralErrors &&
@@ -224,6 +227,18 @@ const matrixToTable = (
         kind: "ragged_row",
         rowNumber: rowIndex + 1,
       });
+    } else if (csvStructuralErrors && !hasAnyValue && rawCells.length > 1) {
+      csvStructuralErrors.push({
+        actualColumns: rawCells.length,
+        expectedColumns: headerRow.length,
+        filePath,
+        kind: "empty_delimited_row",
+        rowNumber: rowIndex + 1,
+      });
+    }
+
+    if (!hasAnyValue) {
+      continue;
     }
 
     const values = Object.create(null);
@@ -277,6 +292,10 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   for (let rowIndex = 0; rowIndex < matrix.length; rowIndex += 1) {
     const row = matrix[rowIndex] ?? [];
 
+    if (rowIndex > 0 && isSingleEmptyCellRow(row)) {
+      continue;
+    }
+
     if (
       csvStructuralErrors &&
       rowIndex > 0 &&
@@ -288,6 +307,19 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
         expectedColumns: headerLength,
         filePath,
         kind: "ragged_row",
+        rowNumber: rowIndex + 1,
+      });
+    } else if (
+      csvStructuralErrors &&
+      rowIndex > 0 &&
+      row.length > 1 &&
+      !row.some((cell) => cell.trim().length > 0)
+    ) {
+      csvStructuralErrors.push({
+        actualColumns: row.length,
+        expectedColumns: headerLength,
+        filePath,
+        kind: "empty_delimited_row",
         rowNumber: rowIndex + 1,
       });
     }
@@ -326,7 +358,7 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   return { duplicateParameters, parameterRows, parameters, rawParameters };
 };
 
-const parseFilingIndicatorRows = (matrix, filePath) => {
+const parseFilingIndicatorRows = (matrix, filePath, csvStructuralErrors) => {
   if (matrix.length === 0) {
     return { filePath, rawHeaders: [], rows: [] };
   }
@@ -341,7 +373,31 @@ const parseFilingIndicatorRows = (matrix, filePath) => {
   for (let rowIndex = startIndex; rowIndex < matrix.length; rowIndex += 1) {
     const row = matrix[rowIndex] ?? [];
 
+    if (isSingleEmptyCellRow(row)) {
+      continue;
+    }
+
     if (!row.some((cell) => cell.trim().length > 0)) {
+      if (rowIndex > 0 && csvStructuralErrors && row.length > 1) {
+        if (rawHeaders.length > 0 && row.length !== rawHeaders.length) {
+          csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: rawHeaders.length,
+            filePath,
+            kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        } else {
+          csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: rawHeaders.length || 2,
+            filePath,
+            kind: "empty_delimited_row",
+            rowNumber: rowIndex + 1,
+          });
+        }
+      }
+
       continue;
     }
 
@@ -873,12 +929,27 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
       for (let rowIndex = 1; rowIndex < parsedCsv.rows.length; rowIndex += 1) {
         const row = parsedCsv.rows[rowIndex] ?? [];
 
+        if (isSingleEmptyCellRow(row)) {
+          continue;
+        }
+
         if (headerLength > 0 && row.length !== headerLength) {
           state.csvStructuralErrors.push({
             actualColumns: row.length,
             expectedColumns: headerLength,
             filePath: normalizedPath,
             kind: "ragged_row",
+            rowNumber: rowIndex + 1,
+          });
+        } else if (
+          row.length > 1 &&
+          !row.some((cell) => cell.trim().length > 0)
+        ) {
+          state.csvStructuralErrors.push({
+            actualColumns: row.length,
+            expectedColumns: headerLength,
+            filePath: normalizedPath,
+            kind: "empty_delimited_row",
             rowNumber: rowIndex + 1,
           });
         }
@@ -997,7 +1068,8 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
       state.filingIndicatorsPath = normalizedPath;
       state.filingIndicators = parseFilingIndicatorRows(
         parsedCsv.rows,
-        normalizedPath
+        normalizedPath,
+        state.csvStructuralErrors
       );
     }
 

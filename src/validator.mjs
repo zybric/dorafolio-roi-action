@@ -1085,6 +1085,18 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
         severity: "blocking",
         template: err.filePath,
       });
+    } else if (err.kind === "empty_delimited_row") {
+      pushDiag(acc, {
+        column: "CSV Columns",
+        filePath: err.filePath,
+        guidance:
+          "Remove empty comma-only rows exported by spreadsheets from the CSV data section.",
+        message: `Empty comma-only CSV row ${err.rowNumber ?? "?"} in "${safeErrPath}" contains ${err.actualColumns ?? "?"} empty delimited column(s) with no data values (EBA Error 809).`,
+        rowNumber: err.rowNumber,
+        ruleCode: "Error 809",
+        severity: "blocking",
+        template: err.filePath,
+      });
     } else {
       pushDiag(acc, {
         column: "CSV Columns",
@@ -6498,11 +6510,7 @@ const splitCsvHeaderLine = (rawHeaderLine) => {
 };
 
 const findEmptyHeaderColumnPositions = (headers) => {
-  if (
-    !Array.isArray(headers) ||
-    headers.length === 0 ||
-    !headers.some((header) => String(header ?? "").trim().length > 0)
-  ) {
+  if (!Array.isArray(headers) || headers.length === 0) {
     return [];
   }
 
@@ -6587,7 +6595,11 @@ const validateEbaV56EmptyHeaderCells = (pkg, acc) => {
     }
   }
 
-  if (pkg.manifest.parametersRawHeaderLine !== undefined) {
+  if (
+    pkg.manifest.parametersRawHeaderLine !== undefined &&
+    (pkg.manifest.parametersRawHeaderLine.length > 0 ||
+      Object.keys(pkg.parameters).length > 0)
+  ) {
     const emptyPositions = findEmptyHeaderColumnPositions(
       splitCsvHeaderLine(pkg.manifest.parametersRawHeaderLine)
     );
